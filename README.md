@@ -25,7 +25,10 @@ cargo test
 cargo check --no-default-features
 
 # Run the Phase 1 smoke test (writes out/phase1_test.ppm)
-cargo run --example hello_gradient
+cargo run --example phase1
+cargo run --example phase2   # 2D: lines, triangles, Mat3 transforms
+cargo run --example phase3   # 3D: perspective-correct tetrahedron + Z-buffer
+cargo run --example phase4   # 4D-adjacent: lit textured cube (lighting + textures)
 ```
 
 ---
@@ -173,7 +176,7 @@ Texture mapping: `Vertex.uv` holds texture coordinates and is interpolated persp
 
 ---
 
-### Phase 4 — Advanced Rendering *(Planned)*
+### Phase 4 — Advanced Rendering *(Implemented)*
 
 **Expectations:**
 - Lighting models (ambient, diffuse, specular / Phong or Blinn-Phong).
@@ -181,8 +184,59 @@ Texture mapping: `Vertex.uv` holds texture coordinates and is interpolated persp
 - Texture filtering (bilinear, mipmapping).
 - Improved rasterization and programmable-style vertex/fragment stages in Rust.
 
-**Expected Usage:**
-- Configure materials, lights, and vertex/fragment shaders as Rust traits or closures executed by the CPU rasterizer.
+**New public API:**
+- `Material { base, specular, shininess }` — surface albedo/specular/shininess.
+- `PointLight { position, ambient, diffuse, specular }` — point light with per-term color/intensity.
+- `lambert(material, normal, to_light)` — diffuse (Lambert) contribution.
+- `blinn_phong_specular(...)` / `phong_specular(...)` — specular highlights (Blinn-Phong / Phong).
+- `shade_phong_point(material, light, normal, to_light, to_view)` — ambient + diffuse + specular per point.
+- `Texture` — 2D RGBA texture with `sample(u, v)` and bilinear (default) or nearest filtering.
+- `Color::lerp_color(other, t)` — per-channel linear interpolation.
+
+`shading` and `texture` require the `alloc` (or `std`) feature (they own `Vec` data).
+
+**Important fix:** the 3D `Rasterizer` now interpolates color correctly. Vertex colors are in `0..=255` and the perspective-correct path converts them to `0..=255` `u8` (an earlier version passed them to `Color::from_f32`, which expects `0..=1` and clamped everything to white). A regression test (`rasterizer_preserves_color_with_varying_w`) guards this.
+
+**Usage:**
+```rust
+use aether::color::{Color, PixelFormat};
+use aether::depth::DepthBuffer;
+use aether::framebuffer::OwnedFramebuffer;
+use aether::math::{Mat4, Vec3, Vec4};
+use aether::rasterizer::{Rasterizer, Vertex};
+use aether::shading::{shade_phong_point, Material, PointLight};
+use aether::texture::Texture;
+
+let mut owned = OwnedFramebuffer::new(640, 360, PixelFormat::Argb8888)?;
+let mut fb = owned.as_framebuffer_mut();
+let mut depth = DepthBuffer::new(640, 360)?;
+let mut rasterizer = Rasterizer::new(&mut depth);
+
+let light = PointLight::new(
+    Vec3::new(4.0, 5.0, 6.0),
+    Color::rgba(40, 40, 40, 255),     // ambient
+    Color::rgba(230, 230, 230, 255),  // diffuse
+    Color::rgba(255, 255, 255, 255),  // specular
+);
+let material = Material::with_specular(Color::WHITE, Color::WHITE, 32.0);
+
+// Sample a texture with bilinear filtering.
+let tex = Texture::gradient(64, 64, Color::BLACK, Color::WHITE).unwrap();
+let albedo = tex.sample(0.5, 0.5);
+
+// Per-face shading (flat), then rasterize a lit triangle.
+let normal = Vec3::Z;
+let to_light = (light.position - Vec3::ZERO).normalize_or_zero();
+let to_view = (Vec3::new(0.0, 0.0, 6.0) - Vec3::ZERO).normalize_or_zero();
+let lit = shade_phong_point(&material, &light, normal, to_light, to_view);
+let _ = albedo; // combine `lit` with texture albedo for the final color
+
+fb.clear(Color::BLACK);
+depth.clear();
+// ... build vertices and call rasterizer.draw_triangle(...) ...
+```
+
+See `examples/phase4.rs` for a full lit, textured cube.
 
 ---
 

@@ -124,7 +124,14 @@ impl<'a> Rasterizer<'a> {
                 let b = (b0 * cow0.2 + b1 * cow1.2 + b2 * cow2.2) * w_recip;
                 let a = (b0 * cow0.3 + b1 * cow1.3 + b2 * cow2.3) * w_recip;
 
-                let color = Color::from_f32(r, g, b, a);
+                // The interpolated components are in [0, 255]; convert to
+                // normalized [0, 1] for Color::from_f32.
+                let color = Color::rgba(
+                    r.clamp(0.0, 255.0) as u8,
+                    g.clamp(0.0, 255.0) as u8,
+                    b.clamp(0.0, 255.0) as u8,
+                    a.clamp(0.0, 255.0) as u8,
+                );
 
                 // NDC depth is linear in screen space for standard projections.
                 let depth = b0 * p0.ndc_z + b1 * p1.ndc_z + b2 * p2.ndc_z;
@@ -214,5 +221,42 @@ impl ScreenPoint {
     #[inline]
     const fn new(x: i32, y: i32) -> Self {
         Self { x, y }
+    }
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::PixelFormat;
+    use crate::framebuffer::Framebuffer;
+
+    /// Regression test: a triangle with varying per-vertex `w` must produce the
+    /// correct interpolated color. Previously the interpolated 0..=255 value was
+    /// passed to `Color::from_f32` (expecting 0..=1), clamping everything to
+    /// white. Guards the perspective-correct color path.
+    #[test]
+    fn rasterizer_preserves_color_with_varying_w() {
+        let mut backing = [0u32; 640 * 360];
+        let mut fb = Framebuffer::from_slice(&mut backing, 640, 360, 640, PixelFormat::Argb8888).unwrap();
+        let mut depth = crate::depth::DepthBuffer::new(640, 360).unwrap();
+        let mut r = Rasterizer::new(&mut depth);
+
+        let color = Color::rgb(82, 49, 132);
+        // Deliberately varied w so perspective interpolation is exercised.
+        let v0 = Vertex { position: Vec4::new(-100.0, -100.0, -5.0, 1.0), color, uv: Vec2::new(0.0, 0.0) };
+        let v1 = Vertex { position: Vec4::new(100.0, -100.0, -5.0, 3.0), color, uv: Vec2::new(1.0, 0.0) };
+        let v2 = Vertex { position: Vec4::new(0.0, 100.0, -5.0, 10.0), color, uv: Vec2::new(0.5, 1.0) };
+
+        r.draw_triangle(&mut fb, &v0, &v1, &v2);
+
+        // Interior pixel should equal the solid color (perspective-correct
+        // interpolation of a constant attribute must be exact).
+        let c = fb.get_pixel(320, 180).expect("interior pixel");
+        assert_eq!(c.r, 82);
+        assert_eq!(c.g, 49);
+        assert_eq!(c.b, 132);
+        assert_eq!(c.a, 255);
     }
 }

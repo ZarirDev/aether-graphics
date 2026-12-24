@@ -22,6 +22,10 @@ pub mod framebuffer;
 pub mod math;
 #[cfg(feature = "alloc")]
 pub mod rasterizer;
+#[cfg(feature = "alloc")]
+pub mod shading;
+#[cfg(feature = "alloc")]
+pub mod texture;
 
 #[cfg(feature = "std")]
 pub mod output;
@@ -34,6 +38,10 @@ pub use framebuffer::{BufferError, Framebuffer};
 pub use math::{Mat3, Mat4, Vec2, Vec2i, Vec3, Vec4};
 #[cfg(feature = "alloc")]
 pub use rasterizer::{Rasterizer, Vertex};
+#[cfg(feature = "alloc")]
+pub use shading::{blinn_phong_specular, lambert, phong_specular, shade_phong_point, Material, PointLight};
+#[cfg(feature = "alloc")]
+pub use texture::Texture;
 
 #[cfg(feature = "alloc")]
 pub use framebuffer::OwnedFramebuffer;
