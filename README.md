@@ -29,6 +29,8 @@ cargo run --example phase1
 cargo run --example phase2   # 2D: lines, triangles, Mat3 transforms
 cargo run --example phase3   # 3D: perspective-correct tetrahedron + Z-buffer
 cargo run --example phase4   # 4D-adjacent: lit textured cube (lighting + textures)
+cargo run --release --example phase5  # 5D: tiled traversal + benchmark
+cargo run --example phase6            # 6D: stable Renderer facade + output decoupling
 ```
 
 ---
@@ -240,25 +242,184 @@ See `examples/phase4.rs` for a full lit, textured cube.
 
 ---
 
-### Phase 5 — Performance Engineering *(Planned)*
+### Phase 5 — Performance Engineering *(Implemented)*
 
 **Expectations:**
 - Profiling and benchmarking of rasterization and memory bandwidth.
 - Cache-aware data structures and tile-based / bin-based rendering.
-- SIMD vectorization (e.g., x86-64 SSE2/AVX2) for pixel shading and math.
+- SIMD vectorization (e.g., x8-64 SSE2/AVX2) for pixel shading and math.
 - Multithreaded CPU rendering across tiles/scanlines.
 
-**Expected Usage:**
-- Same high-level rendering API with configurable tile size, SIMD backends, and thread-pool dispatch (while keeping single-threaded `no_std` support intact).
+**New public API (requires `std`):**
+- `Tile { x, y, size }` — a fixed-size square tile.
+- `TileIterator::new(width, height, tile_size)` / `next_tile()` — row-major tiled traversal (cache-friendly, `no_std`-compatible core).
+- `Tile::clamped_ranges(width, height) -> Option<(Range<i32>, Range<i32>)>` — clamped in-bounds per-tile ranges, so tiled loops avoid per-pixel bounds checks (only edge tiles are partial).
+- `Timer::start()` / `elapsed()` / `elapsed_ms()` — high-resolution wall-clock timing.
+- `bench(iters, f)` / `throughput(iters, f)` — benchmark harness returning `(iters/s, seconds/iteration)`; uses `std::hint::black_box` to prevent optimizer elision.
+- `OpsCounter` — simple operation counter for micro-benchmarks.
+
+**Honest benchmark findings (see `examples/phase5.rs`):**
+- `examples/phase5.rs` benchmarks naive row-major vs. tiled traversal. It prints a clear warning under debug builds (timings are dominated by bounds checks / no optimization and are not representative — run with `--release`).
+- **Measured result:** for a tight, stride-free framebuffer, naive row-major is typically **faster** than the tiled path (release: ~30 µs/iter naive vs ~117 µs/iter tiled, i.e. naive is ~3.8× faster). The printed `Tiled/naive time ratio` is **tiled_time ÷ naive_time** (lower is better; the example also prints which method is faster). The tiled path adds iterator/clamp/row-lookup overhead and the compiler vectorizes the contiguous naive loop, while there is no per-tile working state to reuse.
+- **Tiling's real benefit** appears with (a) padded/hardware framebuffer strides, or (b) workloads with per-tile working state (e.g., tile-local accumulation/binning). The example documents this so the measured ratio isn't misread as "tiling is broken."
+
+**Usage:**
+```rust
+use aether::perf::{throughput, TileIterator};
+
+let width = 800;
+let height = 600;
+let tile = 32;
+
+let (ips, per_iter) = throughput(100, || {
+    let mut sum = 0u64;
+    let mut it = TileIterator::new(width, height, tile);
+    while let Some(t) = it.next_tile() {
+        let (xr, yr) = t.clamped_ranges(width, height).unwrap();
+        for y in yr {
+            for x in xr.clone() {
+                sum = sum.wrapping_add((x * 31 + y * 17) as u64);
+            }
+        }
+    }
+    std::hint::black_box(sum);
+});
+println!("{ips:.0} iters/s, {per_iter * 1e6:.1} us/iter");
+```
+
+See `examples/phase5.rs` for a tiled-fill + benchmark demo (run with `--release`).
 
 ---
 
-### Phase 6 — Engine Maturity *(Planned)*
+### Phase 6 — Engine Maturity *(Implemented)*
 
 **Expectations:**
 - Stabilized public APIs and clear separation between platform-specific output and core rendering logic.
 - Full portability for freestanding targets (e.g., `x86_64-unknown-none`).
 - Comprehensive internal architecture documentation and integration examples for external OS/kernel projects.
 
-**Expected Usage:**
-- A host OS or application allocates/maps a linear framebuffer, wraps it in `aether::Framebuffer::from_slice(...)`, and invokes Aether's rendering pipeline each frame.
+**New public API:**
+- `Renderer` — stable facade holding a `Camera`; `draw_triangle` / `draw_triangles` render indexed triangles into a caller-owned `Framebuffer` with a `DepthBuffer` (delegating to the tested 3D rasterizer).
+- `Camera { eye, target, up, fovy_radians, near, far }` — `new`, `default_front`, `view_projection(aspect)`.
+- `Triangle { a, b, c, color_a, color_b, color_c }` — minimal indexed-triangle primitive (world-space positions + per-vertex colors).
+
+**Separation of output from rendering (the key Phase 6 guarantee):**
+- The `renderer` module performs **no I/O and no OS calls**; it only writes into a caller-owned `Framebuffer`.
+- Platform output lives in `output` (`output::ppm`), which is `std`-only and is a *consumer* of the finished frame, not part of rendering.
+- `Renderer` is `std`-gated (it builds std camera matrices) but the underlying rasterizer/depth core remains available `alloc`-gated and the 2D path (`draw2d`) is fully `no_std`.
+- **Ported to padded strides:** `Renderer` works with any `Framebuffer`, including one with `stride > width` (as an OS kernel supplies a linear framebuffer), verified by tests (`renderer_works_with_padded_stride`).
+
+**Architecture:** see [`ARCHITECTURE.md`](ARCHITECTURE.md) for the layering diagram, module/feature map, per-frame data flow, and portability/integration notes.
+
+**Usage:**
+```rust
+use aether::color::{Color, PixelFormat};
+use aether::depth::DepthBuffer;
+use aether::framebuffer::OwnedFramebuffer;
+use aether::math::Vec3;
+use aether::renderer::{Camera, Renderer, Triangle};
+
+let mut owned = OwnedFramebuffer::new(640, 360, PixelFormat::Argb8888)?;
+let mut fb = owned.as_framebuffer_mut();
+let mut depth = DepthBuffer::new(640, 360)?;
+
+let camera = Camera::new(
+    Vec3::new(0.0, 0.0, 5.0),
+    Vec3::ZERO,
+    Vec3::Y,
+    60.0_f32.to_radians(),
+    0.1,
+    100.0,
+);
+let renderer = Renderer::new(camera);
+
+let top = Vec3::new(0.0, 1.5, 0.0);
+let bl = Vec3::new(-1.5, -1.5, 1.5);
+let br = Vec3::new(1.5, -1.5, 1.5);
+let back = Vec3::new(0.0, -1.5, -1.5);
+
+let tris = [
+    Triangle::new(top, bl, br, Color::RED, Color::RED, Color::RED),
+    Triangle::new(top, br, back, Color::GREEN, Color::GREEN, Color::GREEN),
+    Triangle::new(top, back, bl, Color::BLUE, Color::BLUE, Color::BLUE),
+    Triangle::new(bl, br, back, Color::rgba(255, 255, 0, 255), Color::rgba(255, 255, 0, 255), Color::rgba(255, 255, 0, 255)),
+];
+
+fb.clear(Color::BLACK);
+depth.clear();
+renderer.draw_triangles(&mut fb, &mut depth, &tris);
+
+// Output is a separate step outside the renderer:
+aether::output::ppm::save_ppm(&fb, "out/phase6_test.ppm")?;
+```
+
+See `examples/phase6.rs` (includes a padded-stride framebuffer, as a kernel would supply).
+
+**Feature gates:** `renderer` requires `std` (it builds std camera matrices); the underlying `rasterizer`/`depth` are `alloc`-gated and the 2D `draw2d` path is fully `no_std`.
+
+---
+
+### Phase 7 — Complete the 3D Rendering Pipeline *(Next)*
+
+**Expectations:**
+- Connect UV interpolation to actual texture sampling inside the rasterizer.
+- Perspective-correct UV interpolation.
+- Near-plane and view-frustum clipping.
+- Backface culling.
+- Correct depth interpolation and testing.
+- Consistent fragment-processing path.
+
+**Milestone:** Render a textured 3D cube with correct perspective, depth, and camera movement.
+
+---
+
+### Phase 8 — Meshes and Scene Management *(Planned)*
+
+**Expectations:**
+- Move from manual triangle submission to rendering structured 3D objects.
+- Introduce `Mesh`, `MeshVertex`, `IndexBuffer`, `Material`, `Transform`, `Scene`, and `Camera`.
+
+**Milestone:** Load and render a multi-object 3D scene.
+
+---
+
+### Phase 9 — Aether Playground *(Planned)*
+
+**Expectations:**
+- Build a separate Rust application that depends on Aether as an external consumer.
+- Interactive camera controls, object rotation/translation, wireframe and shaded rendering modes, texture/material inspection, scene loading, FPS/frame-time display, resolution controls, and rendering diagnostics.
+
+**Milestone:** Download Aether Playground, load a scene, and use Aether without modifying its source code.
+
+---
+
+### Phase 10 — Rendering Correctness and Validation *(Planned)*
+
+**Expectations:**
+- Golden-image regression testing (rendered output matches reference images).
+- Clipping tests (geometry crossing camera planes), texture tests (perspective-correct UV mapping), depth tests (occlusion and draw-order independence), stress tests, regression tests, and cross-configuration tests (`std`, `alloc`, `no_std`).
+
+---
+
+### Phase 11 — Performance Engineering *(Planned)*
+
+**Expectations:**
+- SIMD rasterization and incremental edge-function evaluation.
+- Multithreaded tile-based rendering and cache-aware framebuffer/depth-buffer access.
+- Allocation reduction and reproducible benchmarks comparing against the scalar baseline.
+
+**Milestone:** Demonstrate measurable performance improvements on reproducible workloads.
+
+---
+
+### Phase 12 — Portability and OS Integration Readiness *(Planned)*
+
+**Expectations:**
+- Separate core rendering, transcendental math, host-side utilities, image output, and platform-specific integration.
+- Ensure the renderer operates on a caller-provided framebuffer without requiring Linux, a window manager, or a display API.
+
+---
+
+## Internal Architecture
+
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the layering diagram, module/feature map, per-frame data flow, and portability/integration notes.

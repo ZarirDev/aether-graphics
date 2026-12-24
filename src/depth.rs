@@ -7,6 +7,9 @@
 
 use crate::framebuffer::BufferError;
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 /// A heap-allocated depth buffer owning its memory.
 ///
 /// Available when the `alloc` (or `std`) feature is enabled.

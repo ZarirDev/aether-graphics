@@ -6,6 +6,9 @@
 
 use crate::color::Color;
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 /// A 2D texture of RGBA pixels stored as a flat row-major array.
 ///
 /// Dimensions `width x height`, each pixel a [`Color`]. Sampling uses UV
@@ -106,8 +109,8 @@ impl Texture {
         if self.bilinear {
             let fx = fu * (w - 1.0);
             let fy = fv * (h - 1.0);
-            let x0 = fx.floor() as usize;
-            let y0 = fy.floor() as usize;
+            let x0 = floor_no_std(fx) as usize;
+            let y0 = floor_no_std(fy) as usize;
             let tx = fx - x0 as f32;
             let ty = fy - y0 as f32;
 
@@ -145,6 +148,17 @@ impl Texture {
         } else {
             scaled
         }
+    }
+}
+
+/// Floor of an f32, `no_std`-safe (truncation plus correction for negatives).
+#[inline]
+fn floor_no_std(x: f32) -> f32 {
+    let truncated = x as i32 as f32;
+    if x < truncated {
+        truncated - 1.0
+    } else {
+        truncated
     }
 }
 

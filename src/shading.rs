@@ -198,7 +198,7 @@ fn add(a: Vec3, b: Vec3) -> Vec3 {
 /// Returns the zero vector if the length is zero.
 #[inline]
 fn normalize_no_std(v: &Vec3) -> Vec3 {
-    let len = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    let len = sqrt_no_std(v.x * v.x + v.y * v.y + v.z * v.z);
     if len > 0.0 {
         Vec3::new(v.x / len, v.y / len, v.z / len)
     } else {
@@ -206,13 +206,35 @@ fn normalize_no_std(v: &Vec3) -> Vec3 {
     }
 }
 
+/// Computes the square root without `std` using Newton's method starting from
+/// a bit-based initial guess. Sufficient for lighting normalization.
+#[inline]
+fn sqrt_no_std(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    // Initial guess via bit manipulation (fast inverse sqrt style).
+    let x_half = 0.5 * x;
+    let mut i = x.to_bits();
+    i = 0x5f375a82u32.wrapping_sub(i >> 1);
+    let mut y = f32::from_bits(i);
+    // Two Newton iterations for f32 precision.
+    y = y * (1.5 - x_half * y * y);
+    y = y * (1.5 - x_half * y * y);
+    y
+}
+
 /// Rounds an f32 to the nearest integer, half away from zero, without `std`.
 #[inline]
 fn roundf(x: f32) -> f32 {
-    if x >= 0.0 {
-        (x + 0.5).floor()
+    let truncated = x as i32 as f32;
+    let frac = x - truncated;
+    if frac > 0.5 {
+        truncated + 1.0
+    } else if frac < -0.5 {
+        truncated - 1.0
     } else {
-        (x - 0.5).floor()
+        truncated
     }
 }
 

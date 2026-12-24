@@ -165,8 +165,8 @@ impl<'a> Rasterizer<'a> {
         // Y is flipped because NDC Y is up but screen Y is down.
         let width = fb.width() as f32;
         let height = fb.height() as f32;
-        let screen_x = ((ndc_x + 1.0) * 0.5 * width).round() as i32;
-        let screen_y = ((1.0 - ndc_y) * 0.5 * height).round() as i32;
+        let screen_x = roundf((ndc_x + 1.0) * 0.5 * width) as i32;
+        let screen_y = roundf((1.0 - ndc_y) * 0.5 * height) as i32;
 
         Some(ProjectedVertex {
             screen_x,
@@ -200,6 +200,23 @@ fn color_over_w(color: Color, inv_w: f32) -> (f32, f32, f32, f32) {
 #[inline]
 fn uv_over_w(uv: Vec2, inv_w: f32) -> (f32, f32) {
     (uv.x * inv_w, uv.y * inv_w)
+}
+
+/// Rounds an f32 to the nearest integer (half away from zero), `no_std`-safe.
+///
+/// Implemented via truncation (`as i32`) plus sign correction, avoiding the
+/// std-only `f32::floor`.
+#[inline]
+fn roundf(x: f32) -> f32 {
+    let truncated = x as i32 as f32;
+    let frac = x - truncated;
+    if frac > 0.5 {
+        truncated + 1.0
+    } else if frac < -0.5 {
+        truncated - 1.0
+    } else {
+        truncated
+    }
 }
 
 /// A vertex projected to screen-space integer coordinates.

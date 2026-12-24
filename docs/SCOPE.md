@@ -215,6 +215,44 @@ The project will evolve through the following broad stages.
 - Document internal architecture.
 - Prepare the engine for external integration.
 
+### Phase 7 — Complete the 3D Rendering Pipeline
+
+- Perspective-correct UV interpolation.
+- Actual texture sampling inside the rasterizer.
+- Near-plane and frustum clipping.
+- Backface culling.
+- Correct depth interpolation and testing.
+- Consistent fragment-processing path.
+- **Milestone:** Render a textured 3D cube with correct perspective, depth, and camera movement.
+
+### Phase 8 — Meshes and Scene Management
+
+- Introduce `Mesh`, `MeshVertex`, `IndexBuffer`, `Material`, `Transform`, `Scene`, and `Camera`.
+- Move from manual triangle submission to rendering structured 3D objects.
+- **Milestone:** Load and render a multi-object 3D scene.
+
+### Phase 9 — Aether Playground
+
+- Build a separate Rust application that depends on Aether as an external consumer.
+- Interactive camera controls, object rotation/translation, wireframe and shaded modes, texture/material inspection, scene loading, FPS/frame-time display, resolution controls, and rendering diagnostics.
+- **Milestone:** Download, load a scene, and use Aether without modifying its source code.
+
+### Phase 10 — Rendering Correctness and Validation
+
+- Golden-image regression testing against reference renders.
+- Clipping, perspective-correct texture, depth occlusion, stress, regression, and cross-configuration (`std`, `alloc`, `no_std`) tests.
+
+### Phase 11 — Performance Engineering (Pipeline)
+
+- SIMD rasterization and incremental edge-function evaluation.
+- Multithreaded tile-based rendering and cache-aware framebuffer/depth-buffer access.
+- Allocation reduction and reproducible workload benchmarking.
+
+### Phase 12 — Portability and OS Integration Readiness
+
+- Separate core rendering, transcendental math, host-side utilities, image output, and platform-specific integration.
+- Ensure the renderer operates on a caller-provided framebuffer without requiring Linux, a window manager, or a display API.
+
 ---
 
 ## Future Integration

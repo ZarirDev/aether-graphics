@@ -20,8 +20,12 @@ pub mod depth;
 pub mod draw2d;
 pub mod framebuffer;
 pub mod math;
+#[cfg(feature = "std")]
+pub mod perf;
 #[cfg(feature = "alloc")]
 pub mod rasterizer;
+#[cfg(feature = "std")]
+pub mod renderer;
 #[cfg(feature = "alloc")]
 pub mod shading;
 #[cfg(feature = "alloc")]
@@ -35,9 +39,14 @@ pub use color::{Color, PixelFormat};
 pub use depth::DepthBuffer;
 pub use draw2d::{draw_line, draw_triangle, Vertex2D};
 pub use framebuffer::{BufferError, Framebuffer};
+#[cfg(feature = "alloc")]
 pub use math::{Mat3, Mat4, Vec2, Vec2i, Vec3, Vec4};
+#[cfg(feature = "std")]
+pub use perf::{bench, throughput, Tile, TileIterator, Timer, OpsCounter};
 #[cfg(feature = "alloc")]
 pub use rasterizer::{Rasterizer, Vertex};
+#[cfg(feature = "std")]
+pub use renderer::{Camera, Renderer, Triangle};
 #[cfg(feature = "alloc")]
 pub use shading::{blinn_phong_specular, lambert, phong_specular, shade_phong_point, Material, PointLight};
 #[cfg(feature = "alloc")]
