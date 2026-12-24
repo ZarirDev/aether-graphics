@@ -1,0 +1,17 @@
+[package]
+name = "aether"
+version = "0.1.0"
+edition = "2021"
+description = "A CPU-based software graphics engine written in Rust."
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["std"]
+# Enables heap-allocated image buffers (OwnedFramebuffer) via `alloc`.
+alloc = []
+# Enables standard library integration (math libm helpers and file/stream output).
+std = ["alloc"]
+
+[[example]]
+name = "hello_gradient"
+required-features = ["std"]
