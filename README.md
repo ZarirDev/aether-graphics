@@ -56,21 +56,54 @@ save_ppm(&fb, "out/frame.ppm")?;
 
 ---
 
-### Phase 2 — 2D Software Rendering *(Planned)*
+### Phase 2 — 2D Software Rendering *(Implemented)*
 
 **Expectations:**
-- Pixel and line drawing (e.g., Bresenham's line algorithm).
+- Pixel and line drawing (Bresenham's algorithm).
 - 2D triangle rasterization using edge functions / bounding-box traversal.
 - 2D transformations (translation, rotation, scaling via `Mat3` / `Mat4`).
 - Barycentric color interpolation across primitives.
 - Screen-space primitive clipping.
 
-**Expected Usage:**
-- Construct 2D primitives and transform matrices, then rasterize directly into any `Framebuffer<'a>` using scanline/bounding-box loops.
+**New public API:**
+- `Mat3` — 3x3 column-major matrix for 2D affine transforms (`translation`, `scale`, `rotation`, `transform_point`, `transform_vector`).
+- `Vertex2D` — 2D position (`Vec2`) plus `color` attribute.
+- `draw_line(fb, x0, y0, x1, y1, color)` — Bresenham's line algorithm with screen-space clipping.
+- `draw_triangle(fb, v0, v1, v2)` — edge-function triangle rasterizer with linear barycentric color interpolation and screen-space clipping.
+
+`draw2d` is `#![no_std]`-compatible (no `alloc` or `std` required).
+
+**Usage:**
+```rust
+use aether::color::{Color, PixelFormat};
+use aether::draw2d::{draw_line, draw_triangle, Vertex2D};
+use aether::framebuffer::OwnedFramebuffer;
+use aether::math::{Mat3, Vec2};
+
+let mut owned = OwnedFramebuffer::new(640, 360, PixelFormat::Argb8888)?;
+let mut fb = owned.as_framebuffer_mut();
+
+// Bresenham line
+draw_line(&mut fb, 10, 10, 100, 50, Color::RED);
+
+// Transformed, color-interpolated triangle
+let transform = Mat3::translation(Vec2::new(300.0, 200.0))
+    * Mat3::rotation(0.5)
+    * Mat3::scale(Vec2::new(1.5, 1.0));
+let p0 = transform * Vec2::new(-40.0, -40.0);
+let p1 = transform * Vec2::new(40.0, -40.0);
+let p2 = transform * Vec2::new(0.0, 40.0);
+draw_triangle(
+    &mut fb,
+    &Vertex2D { position: p0, color: Color::RED },
+    &Vertex2D { position: p1, color: Color::GREEN },
+    &Vertex2D { position: p2, color: Color::BLUE },
+);
+```
 
 ---
 
-### Phase 3 — 3D Rendering *(Planned)*
+### Phase 3 — 3D Rendering *(Implemented)*
 
 **Expectations:**
 - 3D camera transformations (view matrix / look-at).
@@ -79,8 +112,64 @@ save_ppm(&fb, "out/frame.ppm")?;
 - Depth buffering (`DepthBuffer` / Z-buffer) for visibility determination.
 - Basic texture mapping (UV coordinates and nearest/bilinear sampling).
 
-**Expected Usage:**
-- Supply a `Framebuffer<'a>` and a matching depth buffer, transform 3D meshes through model-view-projection matrices, and rasterize indexed triangles.
+**New public API:**
+- `Mat4::look_at(eye, center, up)` — right-handed look-at view matrix (camera looks down negative Z).
+- `Mat4::perspective(fovy_radians, aspect, near, far)` — right-handed perspective projection.
+- `Mat4::orthographic(left, right, bottom, top, near, far)` — right-handed orthographic projection (`#![no_std]`-compatible).
+- `DepthBuffer` — heap-allocated Z-buffer storing NDC depth (`+1.0` farthest), with depth test (`<`) and conditional write.
+- `Vertex` — clip-space position (`Vec4`) plus `color` and `uv` attributes.
+- `Rasterizer::draw_triangle(&mut self, fb: &mut Framebuffer, v0, v1, v2)` — perspective-correct edge-function rasterizer with depth testing.
+
+`DepthBuffer`, `Rasterizer`, and `Vertex` require the `alloc` (or `std`) feature.
+
+**Usage:**
+```rust
+use aether::color::{Color, PixelFormat};
+use aether::depth::DepthBuffer;
+use aether::framebuffer::{Framebuffer, OwnedFramebuffer};
+use aether::math::{Mat4, Vec3, Vec4};
+use aether::rasterizer::{Rasterizer, Vertex};
+
+let mut owned = OwnedFramebuffer::new(640, 360, PixelFormat::Argb8888)?;
+let mut fb = owned.as_framebuffer_mut();
+let mut depth = DepthBuffer::new(640, 360)?;
+let mut rasterizer = Rasterizer::new(&mut depth);
+
+let view = Mat4::look_at(
+    Vec3::new(0.0, 0.0, 5.0),   // eye
+    Vec3::ZERO,                 // center
+    Vec3::Y,                    // up
+);
+let proj = Mat4::perspective(45.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+let mvp = proj * view;
+
+let transform = |p: Vec3| -> Vec4 {
+    mvp * Vec4::from_point(p)
+};
+
+fb.clear(Color::BLACK);
+depth.clear();
+
+let v0 = Vertex {
+    position: transform(Vec3::new(-1.0, -1.0, 0.0)),
+    color: Color::RED,
+    uv: aether::math::Vec2::new(0.0, 0.0),
+};
+let v1 = Vertex {
+    position: transform(Vec3::new(1.0, -1.0, 0.0)),
+    color: Color::GREEN,
+    uv: aether::math::Vec2::new(1.0, 0.0),
+};
+let v2 = Vertex {
+    position: transform(Vec3::new(0.0, 1.0, 0.0)),
+    color: Color::BLUE,
+    uv: aether::math::Vec2::new(0.5, 1.0),
+};
+
+rasterizer.draw_triangle(&mut fb, &v0, &v1, &v2);
+```
+
+Texture mapping: `Vertex.uv` holds texture coordinates and is interpolated perspective-correctly. Sample from a texture (not yet provided by Aether) using the interpolated UV to complete basic texture mapping.
 
 ---
 

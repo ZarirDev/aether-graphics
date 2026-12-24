@@ -117,6 +117,66 @@ impl Mat4 {
     pub fn transform_vector(self, v: Vec3) -> Vec3 {
         self.mul_vec4(Vec4::from_vector(v)).truncate()
     }
+
+    /// Builds a right-handed look-at view matrix.
+    ///
+    /// `eye` is the camera position, `center` is the point the camera looks at,
+    /// and `up` is the world-up direction. The resulting matrix transforms world
+    /// space into camera space (camera looks down the negative Z axis).
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn look_at(eye: Vec3, center: Vec3, up: Vec3) -> Self {
+        let f = (center - eye).normalize_or_zero();
+        let s = f.cross(up).normalize_or_zero();
+        let u = s.cross(f);
+
+        Self::from_cols(
+            [s.x, u.x, -f.x, 0.0],
+            [s.y, u.y, -f.y, 0.0],
+            [s.z, u.z, -f.z, 0.0],
+            [-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0],
+        )
+    }
+
+    /// Builds a right-handed perspective projection matrix.
+    ///
+    /// `fovy_radians` is the vertical field of view, `aspect` is width/height,
+    /// and `near`/`far` are the clip plane distances.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn perspective(fovy_radians: f32, aspect: f32, near: f32, far: f32) -> Self {
+        let f = 1.0 / (fovy_radians / 2.0).tan();
+        let nf = 1.0 / (near - far);
+        Self::from_cols(
+            [f / aspect, 0.0, 0.0, 0.0],
+            [0.0, f, 0.0, 0.0],
+            [0.0, 0.0, (far + near) * nf, -1.0],
+            [0.0, 0.0, far * near * nf * 2.0, 0.0],
+        )
+    }
+
+    /// Builds a right-handed orthographic projection matrix.
+    ///
+    /// `left`, `right`, `bottom`, `top` define the viewing box, and `near`/`far`
+    /// are the clip plane distances. No transcendental functions are used, so
+    /// this is `#![no_std]`-compatible.
+    #[inline]
+    pub fn orthographic(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Self {
+        let rl = 1.0 / (right - left);
+        let tb = 1.0 / (top - bottom);
+        let fn_ = 1.0 / (far - near);
+        Self::from_cols(
+            [2.0 * rl, 0.0, 0.0, 0.0],
+            [0.0, 2.0 * tb, 0.0, 0.0],
+            [0.0, 0.0, -2.0 * fn_, 0.0],
+            [
+                -(right + left) * rl,
+                -(top + bottom) * tb,
+                -(far + near) * fn_,
+                1.0,
+            ],
+        )
+    }
 }
 
 impl Mul for Mat4 {

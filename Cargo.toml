@@ -13,5 +13,13 @@ alloc = []
 std = ["alloc"]
 
 [[example]]
-name = "hello_gradient"
+name = "phase1"
+required-features = ["std"]
+
+[[example]]
+name = "phase3"
+required-features = ["std"]
+
+[[example]]
+name = "phase2"
 required-features = ["std"]
