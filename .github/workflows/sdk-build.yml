@@ -1,3 +1,4 @@
+```yaml
 name: Build Aether SDK artifacts
 
 on:
@@ -12,6 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ ubuntu-latest, windows-latest ]
+
     steps:
       - uses: actions/checkout@v4
 
@@ -34,9 +36,19 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path target/release/aether.dll -DestinationPath aether-windows.zip
 
-      - name: Upload zip artifact
+      - name: Upload zip artifact (Linux)
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
-          name: aether-${{ runner.os }}
-          path: aether-${{ runner.os }}.zip
+          name: aether-Linux
+          path: aether-linux.zip
           retention-days: 30
+
+      - name: Upload zip artifact (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-Windows
+          path: aether-windows.zip
+          retention-days: 30
+```
