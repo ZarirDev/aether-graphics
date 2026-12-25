@@ -35,3 +35,11 @@ required-features = ["std"]
 [[example]]
 name = "phase6"
 required-features = ["std"]
+
+[[example]]
+name = "phase7"
+required-features = ["std"]
+
+[[example]]
+name = "phase8"
+required-features = ["std"]

@@ -31,6 +31,9 @@ cargo run --example phase3   # 3D: perspective-correct tetrahedron + Z-buffer
 cargo run --example phase4   # 4D-adjacent: lit textured cube (lighting + textures)
 cargo run --release --example phase5  # 5D: tiled traversal + benchmark
 cargo run --example phase6            # 6D: stable Renderer facade + output decoupling
+cargo run --release --example phase7  # 7D: textured cube (UV sampling, culling, clipping)
+cargo run --release --example phase8  # 8D: multi-object scene (meshes, scene, camera)
+cargo run --release --manifest-path playground/Cargo.toml  # 9D: Aether Playground (external consumer)
 ```
 
 ---
@@ -359,7 +362,7 @@ See `examples/phase6.rs` (includes a padded-stride framebuffer, as a kernel woul
 
 ---
 
-### Phase 7 — Complete the 3D Rendering Pipeline *(Next)*
+### Phase 7 — Complete the 3D Rendering Pipeline *(Implemented)*
 
 **Expectations:**
 - Connect UV interpolation to actual texture sampling inside the rasterizer.
@@ -369,27 +372,123 @@ See `examples/phase6.rs` (includes a padded-stride framebuffer, as a kernel woul
 - Correct depth interpolation and testing.
 - Consistent fragment-processing path.
 
-**Milestone:** Render a textured 3D cube with correct perspective, depth, and camera movement.
+**New public API (on `Rasterizer`, alloc-gated):**
+- `Rasterizer::draw_triangle_textured(fb, v0, v1, v2, texture, cull_backface)` — rasterizes a textured triangle with:
+  - **perspective-correct UV interpolation** (`(u/w, v/w) / (1/w)`) sampled from `texture` with bilinear filtering, modulated by the vertex color (`color * texel`),
+  - **backface culling** when `cull_backface` is `true` (CCW front-face convention under the Y-down screen),
+  - **near-plane clipping** against `z >= -w` (a helper, `clip_near_plane`, splits the triangle into 0–2 sub-triangles; entirely-behind geometry is skipped).
+- **Perspective-correct depth**: the textured path interpolates `z/w` with perspective correction (the earlier screen-linear approximation is used by the color-only path). A bug where the textured path double-applied the `1/w` divide (rejecting all fragments via the depth test) was found and fixed; regression tests cover it.
+
+**Tests added (5, std-gated since they build valid clip coords via `Mat4::look_at`/`perspective`):**
+- `textured_triangle_samples_uv_and_modulates` — UV sampling produces the texel color.
+- `textured_triangle_with_color_modulation` — `color * texel` channel product.
+- `backface_culling_skips_flipped_triangle` — back-facing skipped when culling, rendered when not.
+- `near_plane_clipping_removes_behind_geometry` — behind-camera triangle skipped.
+- `near_plane_clipping_keeps_partly_visible` — straddling triangle keeps its visible front part.
+
+**Milestone demo:** `examples/phase7.rs` renders a checker-textured 3D cube with an orbiting camera, using backface culling and near-plane clipping, writing `out/phase7_test.ppm`. The checker pattern visibly confirms perspective-correct UV mapping.
+
+**Usage:**
+```rust
+use aether::color::{Color, PixelFormat};
+use aether::depth::DepthBuffer;
+use aether::framebuffer::OwnedFramebuffer;
+use aether::math::{Mat4, Vec3, Vec4};
+use aether::rasterizer::{Rasterizer, Vertex};
+use aether::texture::Texture;
+
+let mut owned = OwnedFramebuffer::new(640, 360, PixelFormat::Argb8888)?;
+let mut fb = owned.as_framebuffer_mut();
+let mut depth = DepthBuffer::new(640, 360)?;
+
+let view = Mat4::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, Vec3::Y);
+let proj = Mat4::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+let mvp = proj * view;
+
+// A textured triangle: positions are clip space (mvp * world point).
+let v0 = Vertex { position: mvp * Vec4::from_point(Vec3::new(-1.0, -1.0, 0.0)), color: Color::WHITE, uv: Vec2::new(0.0, 0.0) };
+let v1 = Vertex { position: mvp * Vec4::from_point(Vec3::new(1.0, -1.0, 0.0)), color: Color::WHITE, uv: Vec2::new(1.0, 0.0) };
+let v2 = Vertex { position: mvp * Vec4::from_point(Vec3::new(0.0, 1.0, 0.0)), color: Color::WHITE, uv: Vec2::new(0.5, 1.0) };
+
+let texture = Texture::gradient(8, 8, Color::BLACK, Color::WHITE).unwrap();
+let mut rasterizer = Rasterizer::new(&mut depth);
+fb.clear(Color::BLACK);
+depth.clear();
+rasterizer.draw_triangle_textured(&mut fb, &v0, &v1, &v2, &texture, true);
+```
+
+See `examples/phase7.rs` for the textured-cube demo with camera movement.
+
+**Feature gates:** `draw_triangle_textured` requires `alloc` (it uses `Texture`); the 5 new tests are `std`-gated because they build valid clip coordinates via std camera matrices.
 
 ---
 
-### Phase 8 — Meshes and Scene Management *(Planned)*
+### Phase 8 — Meshes and Scene Management *(Implemented)*
 
-**Expectations:**
-- Move from manual triangle submission to rendering structured 3D objects.
-- Introduce `Mesh`, `MeshVertex`, `IndexBuffer`, `Material`, `Transform`, `Scene`, and `Camera`.
+**API:**
+- `mesh::MeshVertex` — object-space position, normal, UV, color.
+- `mesh::IndexBuffer` — `u32` index list; `from_slice`, `from_vec`, `triangle_count`.
+- `mesh::Mesh` — `new`, `from_triangle_lists`, `from_triangles`, `triangle`, `cube`, `plane`, `bounds`, `vertices`, `indices`.
+- `mesh::Transform` — translation / Euler rotation / scale; `matrix()` (std).
+- `mesh::Material` — albedo + optional `Texture` + specular/shininess (`new`/`with_specular`/`with_texture`/`with_texture_and_specular`).
+- `mesh::Scene` / `SceneObject` — `new`, `add`, `object`, `objects`, `len`, `is_empty`, `clear`, `draw` (std); renders in draw order with depth testing and backface culling.
+- `mesh::Camera` — perspective camera (mirrors `renderer::Camera`); `view_projection` (std).
 
-**Milestone:** Load and render a multi-object 3D scene.
+**Tests:** 68 default / 41 alloc-only (mesh unit tests + Phase 7 tests). `no_std` and alloc-only builds clean.
+
+**Milestone demo:** `examples/phase8.rs` — ground plane, checker-textured cube, orange tetrahedron, hand-built indexed quad, single frame to `out/phase8_test.ppm` (4 objects, 20 triangles).
+
+**Usage:**
+```rust
+use aether::mesh::{Camera, Material, Mesh, Scene, Transform};
+use aether::math::Vec3;
+
+let mut scene = Scene::new();
+scene.object(Mesh::plane(24.0), Transform::translation(Vec3::ZERO), Material::new(Color::rgb(35, 35, 45)));
+scene.object(Mesh::cube(2.0), Transform::new(Vec3::new(-2.5, 1.0, 0.0), Vec3::new(0.3, 0.6, 0.1), Vec3::ONE), Material::with_texture(Color::WHITE, checker));
+
+let camera = Camera::new(Vec3::new(0.0, 3.5, 9.0), Vec3::new(0.0, 0.5, 0.0), Vec3::Y, 60.0_f32.to_radians(), 0.1, 100.0);
+fb.clear(Color::BLACK);
+depth.clear();
+scene.draw(&mut fb, &mut depth, &camera);
+```
+
+**Feature gates:** `Transform::matrix`, `Camera::view_projection`, and `Scene::draw` are `#[cfg(feature = "std")]`; data types are alloc-gated. `mesh::Material` and `mesh::Camera` are accessed via the `mesh` module to avoid name conflicts with `shading::Material` and `renderer::Camera`. `f32::sqrt` is unavailable in no_std, so `mesh.rs` uses a core-compatible `inv_sqrt` (Quake magic + 2 Newton iterations).
+
+**Quick Start:** `cargo run --release --example phase8`
 
 ---
 
-### Phase 9 — Aether Playground *(Planned)*
+### Phase 9 — Aether Playground *(Implemented)*
 
 **Expectations:**
-- Build a separate Rust application that depends on Aether as an external consumer.
-- Interactive camera controls, object rotation/translation, wireframe and shaded rendering modes, texture/material inspection, scene loading, FPS/frame-time display, resolution controls, and rendering diagnostics.
+- Build a separate Rust application (`playground/`) that depends on Aether as an external consumer via a path dependency.
+- Interactive camera controls (simulated via an orbiting camera across a frame sequence — Aether has no windowing, out of scope).
+- Object rotation/translation (per-frame transform updates on each `SceneObject`).
+- Wireframe and shaded rendering modes: shaded uses `Scene::draw` (textured, perspective-correct, depth-tested); wireframe draws triangle edges via `draw2d::draw_line` after projecting vertices through the MVP matrix.
+- Texture/material inspection: per-object `mesh::Material` (checker texture on ground/cube, solid orange on tetrahedron, solid white on sign).
+- Scene loading: programmatic `build_scene()` constructs a `mesh::Scene`; structured as an extension point for file-based loading.
+- FPS/frame-time display: `perf::Timer` times each pass, diagnostics printed to stdout (per-frame and per-resolution averages).
+- Resolution controls: renders at 640×360, 800×450, and 1280×720.
+- Rendering diagnostics: triangles submitted per frame, shaded/wireframe timings, FPS estimates.
 
-**Milestone:** Download Aether Playground, load a scene, and use Aether without modifying its source code.
+**New public API:** none — Phase 9 consumes only existing public APIs (`mesh`, `color`, `depth`, `framebuffer`, `draw2d`, `perf`, `output::ppm`, `math`). No changes to the `aether` crate source were required.
+
+**Usage:**
+```bash
+# Build and run the playground (separate crate, external consumer of aether)
+cargo run --release --manifest-path playground/Cargo.toml
+```
+
+Output files are written to `out/`:
+- `out/playground_shaded_<W>x<H>_<f>.ppm` — shaded textured render
+- `out/playground_wireframe_<W>x<H>_<f>.ppm` — wireframe edge render
+
+Each run produces `FRAME_COUNT` frames per resolution with an orbiting camera. Stdout prints per-frame diagnostics (camera angle, triangles submitted, shaded/wireframe ms) and per-resolution averages (ms + FPS).
+
+See `playground/src/main.rs` for the full demo source.
+
+**Milestone:** Aether Playground downloads, loads a scene, and uses Aether without modifying its source code — satisfied via `playground/Cargo.toml`'s path dependency on the `aether` crate.
 
 ---
 

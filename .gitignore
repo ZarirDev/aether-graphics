@@ -1,4 +1,12 @@
+# Cargo build output
 /target
+/playground/target
 
+# Editor/IDE backup files
 **/*.rs.bak
+
+# Rendered output artifacts (PPM frames, generated images)
 /out
+
+# Kilo agent planning/session state (not project source)
+.kilo2/

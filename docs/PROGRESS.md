@@ -265,8 +265,8 @@ To be precise about what the engine does **not** yet do:
 - **No SIMD vectorization or multithreading** yet — `perf` provides tooling and
   tiling structures, but the rasterizers are scalar single-threaded. (Phase 5 is
   infrastructure, not yet applied acceleration.)
-- **No mesh/index buffers** — geometry is supplied as triangles/vertices
-  (the `renderer` facade takes triangles); there is no indexed mesh type yet.
+- **Mesh/index buffers** — `mesh::Mesh`, `MeshVertex`, `IndexBuffer` introduced in Phase 8 (cube, plane, from_triangles, hand-built quads).
+- **Scene management** — `mesh::Scene`, `SceneObject`, `Transform`, `Material`, `Camera` render multi-object scenes with depth testing and backface culling.
 - **`Mat3::rotation` and camera/projection matrices that need trig/sqrt
   (`look_at`, `perspective`, `Vec3::length/normalize`) are `std`-gated**; the
   `no_std` core provides orthographic projection and translation/scale but not
@@ -293,6 +293,6 @@ To be precise about what the engine does **not** yet do:
 | Stable render facade, output decoupled | ✅ | `renderer` / std |
 | Tiled traversal, timing, benchmarks | ✅ (infrastructure) | `perf` / std |
 | SIMD / multithreaded rendering | ❌ (not yet) | — |
-| Indexed mesh buffers | ❌ | — |
+| Indexed mesh buffers | ✅ | `mesh::Mesh`, `MeshVertex`, `IndexBuffer` (Phase 8) |
 | Padded-stride / kernel framebuffer integration | ✅ | `framebuffer` / `renderer` |
 | Pure `no_std` core (2D + math + buffers) | ✅ | default/no_std build |

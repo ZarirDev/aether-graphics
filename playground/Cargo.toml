@@ -1,0 +1,8 @@
+[package]
+name = "aether-playground"
+version = "0.1.0"
+edition = "2021"
+description = "Aether Playground — standalone consumer of the aether crate."
+
+[dependencies]
+aether = { path = "..", features = ["std"] }

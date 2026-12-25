@@ -24,6 +24,8 @@ pub mod math;
 pub mod perf;
 #[cfg(feature = "alloc")]
 pub mod rasterizer;
+#[cfg(feature = "alloc")]
+pub mod mesh;
 #[cfg(feature = "std")]
 pub mod renderer;
 #[cfg(feature = "alloc")]
@@ -45,6 +47,8 @@ pub use math::{Mat3, Mat4, Vec2, Vec2i, Vec3, Vec4};
 pub use perf::{bench, throughput, Tile, TileIterator, Timer, OpsCounter};
 #[cfg(feature = "alloc")]
 pub use rasterizer::{Rasterizer, Vertex};
+#[cfg(feature = "alloc")]
+pub use mesh::{IndexBuffer, Mesh, MeshVertex, Scene, SceneObject, Transform};
 #[cfg(feature = "std")]
 pub use renderer::{Camera, Renderer, Triangle};
 #[cfg(feature = "alloc")]
