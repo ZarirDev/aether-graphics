@@ -1,4 +1,3 @@
-```yaml
 name: Build Aether SDK artifacts
 
 on:
@@ -51,4 +50,3 @@ jobs:
           name: aether-Windows
           path: aether-windows.zip
           retention-days: 30
-```
