@@ -99,25 +99,30 @@ impl DepthBuffer {
         }
     }
 
-    /// Performs a depth test: returns `true` if `value` is closer than the
-    /// stored depth at `(x, y)`. Does not modify the buffer.
+    /// Performs a depth test: returns `true` if `value` is closer than or equal
+    /// to the stored depth at `(x, y)`. Does not modify the buffer.
+    ///
+    /// Uses `<=` so that when two coplanar triangles produce the same depth at
+    /// a shared edge pixel, the second triangle consistently overwrites the
+    /// first. This makes shared-edge rendering deterministic and avoids one
+    /// triangle's shadow lookup being arbitrarily discarded.
     #[inline]
     pub fn test(&self, x: usize, y: usize, value: f32) -> bool {
         if x >= self.width || y >= self.height {
             return false;
         }
-        value < self.depth[y * self.stride + x]
+        value <= self.depth[y * self.stride + x]
     }
 
     /// Writes `value` to the depth buffer at `(x, y)` if it passes the depth
-    /// test (`value < current`). Returns `true` if the write occurred.
+    /// test (`value <= current`). Returns `true` if the write occurred.
     #[inline]
     pub fn set_depth(&mut self, x: usize, y: usize, value: f32) -> bool {
         if x >= self.width || y >= self.height {
             return false;
         }
         let idx = y * self.stride + x;
-        if value < self.depth[idx] {
+        if value <= self.depth[idx] {
             self.depth[idx] = value;
             true
         } else {

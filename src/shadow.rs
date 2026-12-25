@@ -215,7 +215,14 @@ impl ShadowMap {
             for dx in -1..=1 {
                 let sx = (cx + dx).clamp(0, max_x) as usize;
                 let map_z = self.depth.depth(sx, sy).unwrap_or(1.0);
-                if biased_z <= map_z {
+                // Small epsilon prevents floating-point differences at shadow-map
+                // texel boundaries from causing incorrect self-shadowing. Two
+                // adjacent triangles that share an edge can interpolate to
+                // slightly different world positions, mapping to different
+                // shadow-map texels. The epsilon ensures that a fragment whose
+                // depth is within epsilon of the stored depth is treated as lit.
+                let epsilon = 1e-4;
+                if biased_z <= map_z + epsilon {
                     lit += 1.0;
                 }
             }
@@ -298,6 +305,14 @@ mod tests {
     use super::*;
     #[cfg(feature = "std")]
     use crate::color::Color;
+    #[cfg(feature = "std")]
+    use crate::color::PixelFormat;
+    #[cfg(feature = "std")]
+    use crate::depth::DepthBuffer;
+    #[cfg(feature = "std")]
+    use crate::framebuffer::OwnedFramebuffer;
+    #[cfg(feature = "std")]
+    use crate::mesh::{Camera, Material, Mesh, Scene, Transform};
 
     #[test]
     #[cfg(feature = "std")]
@@ -333,5 +348,208 @@ mod tests {
         assert!(sm.sample_pcf(Vec3::new(0.0, 0.0, 0.0), 1.0) < 0.1);
         // Ground point outside blocker is fully lit.
         assert!(sm.sample_pcf(Vec3::new(3.5, 0.0, 0.0), 1.0) > 0.9);
+    }
+
+    /// End-to-end test: render a floor + cube scene with shadows and verify
+    /// there are no isolated shadow artifacts on the floor's diagonal edge
+    /// (the shared edge between the two floor triangles).
+    ///
+    /// Tests multiple camera angles and light directions.
+    #[test]
+    #[cfg(feature = "std")]
+    fn no_isolated_shadow_artifacts_on_floor_diagonal() {
+        const WIDTH: usize = 640;
+        const HEIGHT: usize = 480;
+        const SHADOW_RES: usize = 512;
+
+        fn unpack_argb(packed: u32) -> (u8, u8, u8) {
+            (
+                ((packed >> 16) & 0xFF) as u8,
+                ((packed >> 8) & 0xFF) as u8,
+                (packed & 0xFF) as u8,
+            )
+        }
+
+        fn brightness(r: u8, g: u8, b: u8) -> u32 {
+            (r as u32 + g as u32 + b as u32) / 3
+        }
+
+        fn render_scene(
+            camera: Camera,
+            light: DirectionalLight,
+        ) -> OwnedFramebuffer {
+            let mut owned =
+                OwnedFramebuffer::new(WIDTH, HEIGHT, PixelFormat::Argb8888).unwrap();
+            let mut fb = owned.as_framebuffer_mut();
+            let mut depth = DepthBuffer::new(WIDTH, HEIGHT).unwrap();
+            fb.clear(Color::BLACK);
+            depth.clear();
+
+            let mut scene = Scene::new();
+            scene.object(
+                Mesh::plane(20.0),
+                Transform::translation(Vec3::ZERO),
+                Material::new(Color::rgb(128, 128, 128)),
+            );
+            scene.object(
+                Mesh::cube(2.0),
+                Transform::translation(Vec3::new(0.0, 1.0, 0.0)),
+                Material::new(Color::rgb(0, 0, 255)),
+            );
+
+            let mut shadow_map = ShadowMap::from_directional_light(
+                SHADOW_RES,
+                SHADOW_RES,
+                &light,
+                Vec3::new(0.0, 0.5, 0.0),
+                12.0,
+                20.0,
+                1.0,
+                40.0,
+            )
+            .unwrap();
+
+            scene.draw_lit_with_shadows(
+                &mut fb,
+                &mut depth,
+                &camera,
+                &light,
+                &mut shadow_map,
+            );
+            owned
+        }
+
+        /// Count isolated dark pixels: dark (< 80) with all 8 neighbors bright (> 100).
+        fn count_isolated_dark(fb: &mut OwnedFramebuffer) -> usize {
+            let fb_view = fb.as_framebuffer_mut();
+            let mut grid: Vec<Vec<u32>> = Vec::new();
+            for y in 0..HEIGHT {
+                let row = fb_view.row(y).unwrap();
+                let mut row_bright = Vec::new();
+                for x in 0..WIDTH {
+                    let packed = row[x];
+                    if packed == 0 {
+                        row_bright.push(0);
+                    } else {
+                        let (r, g, b) = unpack_argb(packed);
+                        row_bright.push(brightness(r, g, b));
+                    }
+                }
+                grid.push(row_bright);
+            }
+
+            let mut count = 0;
+            for y in 1..(HEIGHT - 1) {
+                for x in 1..(WIDTH - 1) {
+                    let center = grid[y][x];
+                    if center == 0 || center >= 80 {
+                        continue;
+                    }
+                    let mut all_bright = true;
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nb =
+                                grid[(y as isize + dy) as usize][(x as isize + dx) as usize];
+                            if nb == 0 || nb <= 100 {
+                                all_bright = false;
+                                break;
+                            }
+                        }
+                        if !all_bright {
+                            break;
+                        }
+                    }
+                    if all_bright {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        }
+
+        // Test configurations: (camera, light) pairs covering different angles.
+        let configs: [(Camera, DirectionalLight); 4] = [
+            // Camera looking down at floor, light from upper-left-front
+            (
+                Camera::new(
+                    Vec3::new(0.0, 8.0, 12.0),
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::Y,
+                    45.0_f32.to_radians(),
+                    0.1,
+                    100.0,
+                ),
+                DirectionalLight::new(
+                    Vec3::new(-0.5, -1.0, -0.5),
+                    Color::rgb(40, 40, 50),
+                    Color::rgb(255, 240, 220),
+                    Color::rgb(255, 255, 255),
+                ),
+            ),
+            // Camera from the side, light from above-right
+            (
+                Camera::new(
+                    Vec3::new(10.0, 6.0, 0.0),
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::Y,
+                    45.0_f32.to_radians(),
+                    0.1,
+                    100.0,
+                ),
+                DirectionalLight::new(
+                    Vec3::new(0.5, -1.0, 0.5),
+                    Color::rgb(40, 40, 50),
+                    Color::rgb(255, 240, 220),
+                    Color::rgb(255, 255, 255),
+                ),
+            ),
+            // Camera high above, light from directly above
+            (
+                Camera::new(
+                    Vec3::new(0.0, 15.0, 0.0),
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::Z,
+                    45.0_f32.to_radians(),
+                    0.1,
+                    100.0,
+                ),
+                DirectionalLight::new(
+                    Vec3::new(0.0, -1.0, 0.0),
+                    Color::rgb(40, 40, 50),
+                    Color::rgb(255, 240, 220),
+                    Color::rgb(255, 255, 255),
+                ),
+            ),
+            // Camera low angle, light from front
+            (
+                Camera::new(
+                    Vec3::new(0.0, 3.0, 10.0),
+                    Vec3::new(0.0, 0.5, 0.0),
+                    Vec3::Y,
+                    60.0_f32.to_radians(),
+                    0.1,
+                    100.0,
+                ),
+                DirectionalLight::new(
+                    Vec3::new(0.0, -0.5, -1.0),
+                    Color::rgb(40, 40, 50),
+                    Color::rgb(255, 240, 220),
+                    Color::rgb(255, 255, 255),
+                ),
+            ),
+        ];
+
+        for (i, (camera, light)) in configs.iter().enumerate() {
+            let mut fb = render_scene(*camera, *light);
+            let artifacts = count_isolated_dark(&mut fb);
+            assert_eq!(
+                artifacts, 0,
+                "Config {}: Found {} isolated shadow artifacts on the floor",
+                i, artifacts
+            );
+        }
     }
 }
