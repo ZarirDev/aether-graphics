@@ -227,7 +227,10 @@ void               aether_renderer_destroy(aether_renderer_t* r);
 
 aether_gpu_context_t*  aether_gpu_ctx_new(void);
 void                   aether_gpu_ctx_destroy(aether_gpu_context_t* ctx);
-const char*            aether_gpu_ctx_adapter_name(aether_gpu_context_t* ctx); /* valid while ctx alive */
+/* Returns a heap-allocated C string owned by the caller. Must be freed
+   with aether_gpu_string_free(). Returns NULL on invalid ctx or error. */
+const char*            aether_gpu_ctx_adapter_name(aether_gpu_context_t* ctx);
+void                   aether_gpu_string_free(char* s);
 
 aether_gpu_renderer_t* aether_gpu_renderer_new(aether_gpu_context_t* ctx,
                                                unsigned int w, unsigned int h,

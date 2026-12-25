@@ -930,18 +930,42 @@ pub extern "C" fn aether_gpu_ctx_destroy(ctx: *mut aether_gpu_context_t) {
     }
 }
 
-/// Returns the GPU adapter name (valid while ctx is alive).
+/// Returns the GPU adapter name as a heap-allocated C string.
+///
+/// **Ownership:** The returned pointer is a freshly allocated `CString`
+/// transferred to the caller. The caller must free it with
+/// [`aether_gpu_string_free`] when done. The pointer remains valid until
+/// freed; it is independent of the context's lifetime.
+///
+/// Returns `NULL` if `ctx` is null, invalid, or if no adapter name is
+/// available.
 #[cfg(feature = "gpu")]
 #[no_mangle]
 pub extern "C" fn aether_gpu_ctx_adapter_name(ctx: *mut aether_gpu_context_t) -> *const c_char {
-    unsafe {
-        let ptr = aether_gpu_context_t::with_inner_mut(ctx, |ctx| {
-            ctx.adapter_name().as_ptr() as *const c_char
-        });
-        match ptr {
-            Some(p) => p,
-            None => ptr::null(),
+    catch_panic(|| unsafe {
+        if ctx.is_null() {
+            return None;
         }
+        let h = &mut *(ctx as *mut aether_gpu_context_t);
+        let inner = &mut *(h._ptr as *mut GpuContext);
+        let name = inner.adapter_name();
+        let c_string = std::ffi::CString::new(name).ok()?;
+        let ptr = c_string.into_raw();
+        Some(ptr as *const c_char)
+    }).flatten().unwrap_or(ptr::null())
+}
+
+/// Frees a C string previously returned by [`aether_gpu_ctx_adapter_name`].
+///
+/// Passing `NULL` is safe (no-op).
+#[cfg(feature = "gpu")]
+#[no_mangle]
+pub extern "C" fn aether_gpu_string_free(s: *mut c_char) {
+    if s.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = std::ffi::CString::from_raw(s);
     }
 }
 
@@ -1027,6 +1051,10 @@ pub extern "C" fn aether_gpu_ctx_destroy(_ctx: *mut aether_gpu_context_t) {}
 pub extern "C" fn aether_gpu_ctx_adapter_name(_ctx: *mut aether_gpu_context_t) -> *const c_char {
     ptr::null()
 }
+
+#[cfg(not(feature = "gpu"))]
+#[no_mangle]
+pub extern "C" fn aether_gpu_string_free(_s: *mut c_char) {}
 
 #[cfg(not(feature = "gpu"))]
 #[no_mangle]
