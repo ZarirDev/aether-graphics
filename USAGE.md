@@ -330,6 +330,33 @@ All functions are `extern "C"`. Handles own heap-allocated objects; call the
 matching `*_destroy` to free. POD types (`aether_vec3_t`, `aether_mat4_t`,
 `aether_color_t`, ...) are passed by value.
 
+**Engine initialization / shutdown:** The library is stateless — there is no
+global engine object to initialize or shut down. All resources are created
+through constructor functions and freed through matching destructors. No
+`aether_init()` or `aether_shutdown()` is required.
+
+**Ownership rules:** Every `*_new` / `*_create` transfers ownership to the
+caller, who must call the matching `*_destroy`. Functions that take a handle
+as an argument **borrow** it unless stated otherwise — the caller retains
+ownership and must still destroy it. Specifically:
+
+- `aether_scene_add(scene, obj)` **borrows** `obj` (clones it into the scene);
+  `obj` remains valid and must still be destroyed by the caller. Modifying
+  `obj` after `scene_add` does **not** affect the scene's copy; use
+  `aether_scene_set_object_transform` / `aether_scene_set_object_material`
+  with the object's index to modify it in the scene.
+- `aether_scene_object_new(mesh, transform, material)` **borrows** `mesh`,
+  `transform`, and `material` (clones their data); those handles remain valid.
+- `aether_material_with_texture(albedo, tex)` **borrows** `tex` (clones it);
+  the texture handle remains valid.
+- Passing NULL to any function returns `AETHER_NULL_POINTER` (or NULL for
+  constructors). Destroying NULL is safe (no-op).
+
+**Panic safety:** Every exported function catches Rust panics at the FFI
+boundary and returns an error code / NULL instead of unwinding into C. A panic
+crossing an `extern "C"` boundary is undefined behavior, so this containment is
+essential for safe consumption from C/C++/Python.
+
 | Function | Description |
 |----------|-------------|
 | `aether_vec2_new(x, y)` / `vec3_new` / `vec4_new` | vector constructors |
@@ -338,6 +365,7 @@ matching `*_destroy` to free. POD types (`aether_vec3_t`, `aether_mat4_t`,
 | `aether_fb_new(w, h, format)` -> handle | create framebuffer |
 | `aether_fb_destroy(fb)` | free framebuffer |
 | `aether_fb_clear(fb, color)` / `set_pixel(fb, x, y, color)` / `get_pixel(fb, x, y, &out)` / `fill_rect(fb, x, y, w, h, color)` | pixel ops |
+| `aether_fb_get_pixels(fb)` -> `const uint32_t*` | raw pixel pointer (valid for fb lifetime) |
 | `aether_fb_width(fb)` / `aether_fb_height(fb)` | dimensions |
 | `aether_fb_save_ppm(fb, path)` | write PPM |
 | `aether_depth_new(w, h)` / `destroy` / `clear` / `set_depth(x, y, v)` / `get_depth(x, y, &out)` | depth buffer |
@@ -349,14 +377,39 @@ matching `*_destroy` to free. POD types (`aether_vec3_t`, `aether_mat4_t`,
 | `aether_texture_solid(w, h, color)` / `gradient(w, h, a, b)` / `destroy` / `set_bilinear(tex, on)` | texture |
 | `aether_dir_light_new(dir, ambient, diffuse, specular)` / `destroy` | directional light |
 | `aether_camera_new(eye, target, up, fovy, near, far)` / `destroy` / `default_front()` | camera |
-| `aether_scene_object_new(mesh, transform, material)` / `destroy` | scene object |
-| `aether_scene_new()` / `destroy` / `scene_add(scene, obj)` / `scene_clear(scene)` / `scene_len(scene)` | scene |
+| `aether_scene_object_new(mesh, transform, material)` / `destroy` | scene object (borrows mesh/transform/material) |
+| `aether_scene_object_set_transform(obj, transform)` | modify object's transform |
+| `aether_scene_object_set_material(obj, material)` | modify object's material |
+| `aether_scene_new()` / `destroy` / `scene_add(scene, obj)` / `scene_clear(scene)` / `scene_len(scene)` | scene (scene_add borrows obj) |
+| `aether_scene_set_object_transform(scene, index, transform)` | modify object in scene by index |
+| `aether_scene_set_object_material(scene, index, material)` | modify object in scene by index |
+| `aether_scene_draw(scene, fb, depth, camera)` -> uint | CPU render scene into framebuffer |
+| `aether_scene_draw_lit_with_shadows(scene, fb, depth, camera, light, shadow)` -> uint | CPU lit render with PCF shadows |
 | `aether_renderer_new()` / `destroy` | CPU renderer |
-| `aether_gpu_ctx_new()` / `destroy` / `adapter_name(ctx)` | GPU context |
-| `aether_gpu_renderer_new(ctx, w, h, shadow_res)` / `destroy` / `render_scene(r, scene, camera, light, scx, scy, scz, half_extent)` -> fb handle | GPU renderer |
+| `aether_renderer_draw_triangle(r, fb, depth, &tri)` | draw one triangle (takes `const aether_triangle_t*`) |
+| `aether_shadow_new(w, h, light_vp)` -> handle | create shadow map from light-space matrix |
+| `aether_shadow_from_directional_light(w, h, light, cx,cy,cz, half_extent, dist, near, far)` -> handle | create shadow map from directional light |
+| `aether_shadow_destroy(sm)` / `clear` / `width` / `height` | shadow map ops |
+| `aether_shadow_set_bias(sm, bias)` | set constant depth bias (shadow acne control) |
+| `aether_shadow_set_slope_bias(sm, slope_bias)` | set slope-scaled bias multiplier |
+| `aether_shadow_rasterize_depth_triangle(sm, v0x,v0y,v0z,v0w, v1x,..., v2x,...)` | rasterize triangle depth into shadow map |
+| `aether_shadow_sample_pcf(sm, wx,wy,wz, ndotl)` -> float | 3×3 PCF shadow visibility (1.0=lit, 0.0=shadowed) |
+| `aether_gpu_ctx_new()` / `destroy` / `adapter_name(ctx)` | GPU context (requires `gpu` feature) |
+| `aether_gpu_string_free(s)` | free adapter name string (requires `gpu` feature) |
+| `aether_gpu_renderer_new(ctx, w, h, shadow_res)` / `destroy` / `render_scene(...)` -> fb handle | GPU renderer (requires `gpu` feature) |
 
 Error code `AETHER_OK` (0) means success. Constructors return NULL on failure.
 `aether_gpu_*` functions return NULL when built without the `gpu` feature.
+
+**Point lights:** `PointLight` is defined in the Rust API (`aether::shading::PointLight`)
+but is not yet wired into the scene rendering pipeline. Only directional lights
+are used by `aether_scene_draw_lit_with_shadows`. A `aether_point_light_new`
+function is intentionally **not** exposed through the C ABI until point light
+rendering is implemented.
+
+Returned C strings (e.g. `aether_gpu_ctx_adapter_name`) are heap-allocated
+and owned by the caller. Call `aether_gpu_string_free()` to release them.
+Do not free them with `free()` or any other allocator.
 
 ## 6. Linking per language
 
