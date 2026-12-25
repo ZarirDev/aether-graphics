@@ -73,6 +73,30 @@ required-features = ["gpu"]
 name = "gpu_scene_editor"
 required-features = ["gpu"]
 
+[[example]]
+name = "shadow_artifact_test"
+required-features = ["std"]
+
+[[example]]
+name = "shadow_artifact_analysis"
+required-features = ["std"]
+
+[[example]]
+name = "floor_alone_test"
+required-features = ["std"]
+
+[[example]]
+name = "shadow_differential"
+required-features = ["std"]
+
+[[example]]
+name = "shadow_edge_test"
+required-features = ["std"]
+
+[[example]]
+name = "isolated_artifact_test"
+required-features = ["std"]
+
 [dependencies]
 wgpu = { version = "31", optional = true }
 pollster = { version = "0.4", optional = true }
