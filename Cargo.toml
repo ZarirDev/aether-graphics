@@ -11,6 +11,15 @@ default = ["std"]
 alloc = []
 # Enables standard library integration (math libm helpers and file/stream output).
 std = ["alloc"]
+# Optional GPU-accelerated rendering backend (wgpu).
+gpu = ["std", "dep:wgpu", "dep:pollster"]
+# C ABI / shared-library export for language-neutral consumption.
+ffi = ["std"]
+
+[lib]
+name = "aether"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
 
 [[example]]
 name = "phase1"
@@ -51,3 +60,19 @@ required-features = ["std"]
 [[example]]
 name = "texture_test"
 required-features = ["std"]
+
+[[example]]
+name = "phase11"
+required-features = ["std"]
+
+[[example]]
+name = "gpu_video"
+required-features = ["gpu"]
+
+[[example]]
+name = "gpu_scene_editor"
+required-features = ["gpu"]
+
+[dependencies]
+wgpu = { version = "31", optional = true }
+pollster = { version = "0.4", optional = true }

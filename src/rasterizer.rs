@@ -8,7 +8,9 @@
 use crate::color::Color;
 use crate::depth::DepthBuffer;
 use crate::framebuffer::Framebuffer;
-use crate::math::{Vec2, Vec4};
+use crate::math::{Vec2, Vec3, Vec4};
+use crate::shading::DirectionalLight;
+use crate::shadow::ShadowMap;
 use crate::texture::Texture;
 
 /// A vertex with a clip-space position and per-vertex attributes.
@@ -17,6 +19,22 @@ pub struct Vertex {
     /// Clip-space position `(x, y, z, w)` after the model-view-projection transform.
     pub position: Vec4,
     /// Vertex color.
+    pub color: Color,
+    /// Texture coordinates `(u, v)`.
+    pub uv: Vec2,
+}
+
+/// A vertex with world-space position and normal for per-fragment Blinn-Phong
+/// shading and shadow-map sampling.
+#[derive(Debug, Clone, Copy)]
+pub struct LitVertex {
+    /// Clip-space position `(x, y, z, w)` after the model-view-projection transform.
+    pub position: Vec4,
+    /// World-space position (used for view vector and shadow map lookup).
+    pub world_pos: Vec3,
+    /// World-space surface normal (interpolated and normalized per fragment).
+    pub world_normal: Vec3,
+    /// Vertex color (pre-multiplied by material albedo).
     pub color: Color,
     /// Texture coordinates `(u, v)`.
     pub uv: Vec2,
@@ -316,6 +334,228 @@ impl<'a> Rasterizer<'a> {
         }
     }
 
+    /// Rasterizes a textured, lit, shadow-mapped triangle with per-fragment
+    /// Blinn-Phong shading and near-plane clipping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_triangle_lit(
+        &mut self,
+        fb: &mut Framebuffer<'_>,
+        v0: &LitVertex,
+        v1: &LitVertex,
+        v2: &LitVertex,
+        texture: &Texture,
+        specular: Color,
+        shininess: f32,
+        light: &DirectionalLight,
+        camera_eye: Vec3,
+        shadow_map: Option<&ShadowMap>,
+        cull_backface: bool,
+    ) {
+        let mut clipped = [(*v0, *v1, *v2), (*v0, *v1, *v2)];
+        let n = clip_lit_near_plane(v0, v1, v2, &mut clipped);
+        let to_light = light.to_light();
+        let light_amb = (
+            light.ambient.r as f32 / 255.0,
+            light.ambient.g as f32 / 255.0,
+            light.ambient.b as f32 / 255.0,
+        );
+        let light_diff = (
+            light.diffuse.r as f32 / 255.0,
+            light.diffuse.g as f32 / 255.0,
+            light.diffuse.b as f32 / 255.0,
+        );
+        let light_spec = (
+            light.specular.r as f32 / 255.0,
+            light.specular.g as f32 / 255.0,
+            light.specular.b as f32 / 255.0,
+        );
+        let mat_spec = (
+            specular.r as f32 / 255.0,
+            specular.g as f32 / 255.0,
+            specular.b as f32 / 255.0,
+        );
+
+        for &(t0, t1, t2) in &clipped[..n] {
+            self.draw_lit_triangle(
+                fb,
+                &t0,
+                &t1,
+                &t2,
+                texture,
+                mat_spec,
+                shininess,
+                to_light,
+                light_amb,
+                light_diff,
+                light_spec,
+                camera_eye,
+                shadow_map,
+                cull_backface,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lit_triangle(
+        &mut self,
+        fb: &mut Framebuffer<'_>,
+        v0: &LitVertex,
+        v1: &LitVertex,
+        v2: &LitVertex,
+        texture: &Texture,
+        mat_spec: (f32, f32, f32),
+        shininess: f32,
+        to_light: Vec3,
+        light_amb: (f32, f32, f32),
+        light_diff: (f32, f32, f32),
+        light_spec: (f32, f32, f32),
+        camera_eye: Vec3,
+        shadow_map: Option<&ShadowMap>,
+        cull_backface: bool,
+    ) {
+        let project_pos = |pos: Vec4| -> Option<ProjectedVertex> {
+            if pos.w == 0.0 {
+                return None;
+            }
+            let inv_w = 1.0 / pos.w;
+            let width = fb.width() as f32;
+            let height = fb.height() as f32;
+            Some(ProjectedVertex {
+                screen_x: roundf((pos.x * inv_w + 1.0) * 0.5 * width) as i32,
+                screen_y: roundf((1.0 - pos.y * inv_w) * 0.5 * height) as i32,
+                ndc_z: pos.z * inv_w,
+            })
+        };
+
+        let p0 = match project_pos(v0.position) {
+            Some(p) => p,
+            None => return,
+        };
+        let p1 = match project_pos(v1.position) {
+            Some(p) => p,
+            None => return,
+        };
+        let p2 = match project_pos(v2.position) {
+            Some(p) => p,
+            None => return,
+        };
+
+        let area2 = edge(p0, p1, ScreenPoint::new(p2.screen_x, p2.screen_y));
+        if area2 == 0 || (cull_backface && area2 < 0) {
+            return;
+        }
+
+        let width = fb.width() as i32;
+        let height = fb.height() as i32;
+        let min_x = p0.screen_x.min(p1.screen_x).min(p2.screen_x).clamp(0, width - 1);
+        let max_x = p0.screen_x.max(p1.screen_x).max(p2.screen_x).clamp(0, width - 1);
+        let min_y = p0.screen_y.min(p1.screen_y).min(p2.screen_y).clamp(0, height - 1);
+        let max_y = p0.screen_y.max(p1.screen_y).max(p2.screen_y).clamp(0, height - 1);
+
+        let inv_w0 = 1.0 / v0.position.w;
+        let inv_w1 = 1.0 / v1.position.w;
+        let inv_w2 = 1.0 / v2.position.w;
+
+        let cow0 = color_over_w(v0.color, inv_w0);
+        let cow1 = color_over_w(v1.color, inv_w1);
+        let cow2 = color_over_w(v2.color, inv_w2);
+        let uov0 = uv_over_w(v0.uv, inv_w0);
+        let uov1 = uv_over_w(v1.uv, inv_w1);
+        let uov2 = uv_over_w(v2.uv, inv_w2);
+
+        let wp0 = v0.world_pos * inv_w0;
+        let wp1 = v1.world_pos * inv_w1;
+        let wp2 = v2.world_pos * inv_w2;
+
+        let wn0 = v0.world_normal * inv_w0;
+        let wn1 = v1.world_normal * inv_w1;
+        let wn2 = v2.world_normal * inv_w2;
+
+        let area_f = area2 as f32;
+        let format = fb.format();
+        let has_spec = mat_spec.0 > 0.0 || mat_spec.1 > 0.0 || mat_spec.2 > 0.0;
+
+        for y in min_y..=max_y {
+            let row = match fb.row_mut(y as usize) {
+                Some(r) => r,
+                None => continue,
+            };
+            for x in min_x..=max_x {
+                let w0 = edge(p0, p1, ScreenPoint::new(x, y));
+                let w1 = edge(p1, p2, ScreenPoint::new(x, y));
+                let w2 = edge(p2, p0, ScreenPoint::new(x, y));
+                let b0 = w1 as f32 / area_f;
+                let b1 = w2 as f32 / area_f;
+                let b2 = w0 as f32 / area_f;
+                if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
+                    continue;
+                }
+
+                // Early depth test before texture fetch, PCF shadow lookup, and shading.
+                let depth = b0 * p0.ndc_z + b1 * p1.ndc_z + b2 * p2.ndc_z;
+                if !self.depth.test(x as usize, y as usize, depth) {
+                    continue;
+                }
+
+                let interp_inv_w = b0 * inv_w0 + b1 * inv_w1 + b2 * inv_w2;
+                if interp_inv_w == 0.0 {
+                    continue;
+                }
+                let w_recip = 1.0 / interp_inv_w;
+
+                // Perspective-correct UV + vertex color -> albedo in [0, 1].
+                let u = (b0 * uov0.0 + b1 * uov1.0 + b2 * uov2.0) * w_recip;
+                let v = (b0 * uov0.1 + b1 * uov1.1 + b2 * uov2.1) * w_recip;
+                let texel = texture.sample(u, v);
+
+                let vr = (b0 * cow0.0 + b1 * cow1.0 + b2 * cow2.0) * w_recip;
+                let vg = (b0 * cow0.1 + b1 * cow1.1 + b2 * cow2.1) * w_recip;
+                let vb = (b0 * cow0.2 + b1 * cow1.2 + b2 * cow2.2) * w_recip;
+                let va = (b0 * cow0.3 + b1 * cow1.3 + b2 * cow2.3) * w_recip;
+
+                let ar = (vr.clamp(0.0, 255.0) * texel.r as f32) * (1.0 / 65025.0);
+                let ag = (vg.clamp(0.0, 255.0) * texel.g as f32) * (1.0 / 65025.0);
+                let ab = (vb.clamp(0.0, 255.0) * texel.b as f32) * (1.0 / 65025.0);
+                let aa = (va.clamp(0.0, 255.0) * texel.a as f32) * (1.0 / 65025.0);
+
+                // Perspective-correct world position and normal.
+                let world_pos = (wp0 * b0 + wp1 * b1 + wp2 * b2) * w_recip;
+                let n_raw = (wn0 * b0 + wn1 * b1 + wn2 * b2) * w_recip;
+                let normal = normalize_fast(n_raw);
+
+                let ndotl = normal.dot(to_light).clamp(0.0, 1.0);
+                let shadow = if ndotl > 0.0 {
+                    match shadow_map {
+                        Some(sm) => sm.sample_pcf(world_pos, ndotl),
+                        None => 1.0,
+                    }
+                } else {
+                    0.0
+                };
+
+                // Blinn-Phong specular term (computed only when lit and specular > 0).
+                let spec_factor = if has_spec && shadow > 0.0 && ndotl > 0.0 {
+                    let to_view = normalize_fast(camera_eye - world_pos);
+                    let half = normalize_fast(to_light + to_view);
+                    let ndoth = normal.dot(half).clamp(0.0, 1.0);
+                    pow_fast(ndoth, shininess)
+                } else {
+                    0.0
+                };
+
+                let fr = ar * (light_amb.0 + shadow * light_diff.0 * ndotl)
+                    + shadow * mat_spec.0 * light_spec.0 * spec_factor;
+                let fg = ag * (light_amb.1 + shadow * light_diff.1 * ndotl)
+                    + shadow * mat_spec.1 * light_spec.1 * spec_factor;
+                let fb_ = ab * (light_amb.2 + shadow * light_diff.2 * ndotl)
+                    + shadow * mat_spec.2 * light_spec.2 * spec_factor;
+
+                row[x as usize] = Color::from_f32(fr, fg, fb_, aa).pack(format);
+                self.depth.set_depth(x as usize, y as usize, depth);
+            }
+        }
+    }
+
     /// Projects a clip-space vertex to screen space.
     ///
     /// Returns `None` if `w == 0` (cannot perspective divide).
@@ -457,6 +697,111 @@ fn clip_near_plane(
         out[1] = (result[0], result[2], result[3]);
         2
     }
+}
+
+/// Clips a [`LitVertex`] triangle against the near plane `z + w >= 0`.
+fn clip_lit_near_plane(
+    v0: &LitVertex,
+    v1: &LitVertex,
+    v2: &LitVertex,
+    out: &mut [(LitVertex, LitVertex, LitVertex); 2],
+) -> usize {
+    let inside = |v: &LitVertex| v.position.z + v.position.w >= 0.0;
+    let poly: [LitVertex; 3] = [*v0, *v1, *v2];
+    let mut result: [LitVertex; 4] = [*v0, *v1, *v2, *v0];
+    let mut rn = 0usize;
+
+    for i in 0..3 {
+        let p = poly[i];
+        let q = poly[(i + 1) % 3];
+        let pin = inside(&p);
+        let qin = inside(&q);
+        if pin {
+            result[rn] = p;
+            rn += 1;
+        }
+        if pin != qin {
+            let denom = (q.position.z - p.position.z) + (q.position.w - p.position.w);
+            let t = if denom.abs() > 1e-12 {
+                (-(p.position.z + p.position.w) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            result[rn] = LitVertex {
+                position: Vec4::new(
+                    p.position.x + t * (q.position.x - p.position.x),
+                    p.position.y + t * (q.position.y - p.position.y),
+                    p.position.z + t * (q.position.z - p.position.z),
+                    p.position.w + t * (q.position.w - p.position.w),
+                ),
+                world_pos: p.world_pos.lerp(q.world_pos, t),
+                world_normal: p.world_normal.lerp(q.world_normal, t),
+                color: Color::rgba(
+                    roundf(p.color.r as f32 + t * (q.color.r as f32 - p.color.r as f32))
+                        .clamp(0.0, 255.0) as u8,
+                    roundf(p.color.g as f32 + t * (q.color.g as f32 - p.color.g as f32))
+                        .clamp(0.0, 255.0) as u8,
+                    roundf(p.color.b as f32 + t * (q.color.b as f32 - p.color.b as f32))
+                        .clamp(0.0, 255.0) as u8,
+                    roundf(p.color.a as f32 + t * (q.color.a as f32 - p.color.a as f32))
+                        .clamp(0.0, 255.0) as u8,
+                ),
+                uv: Vec2::new(
+                    p.uv.x + t * (q.uv.x - p.uv.x),
+                    p.uv.y + t * (q.uv.y - p.uv.y),
+                ),
+            };
+            rn += 1;
+        }
+    }
+
+    if rn < 3 {
+        0
+    } else if rn == 3 {
+        out[0] = (result[0], result[1], result[2]);
+        1
+    } else {
+        out[0] = (result[0], result[1], result[2]);
+        out[1] = (result[0], result[2], result[3]);
+        2
+    }
+}
+
+/// Core-compatible vector normalization via fast inverse square root.
+#[inline]
+fn normalize_fast(v: Vec3) -> Vec3 {
+    let len_sq = v.x * v.x + v.y * v.y + v.z * v.z;
+    if len_sq > 1e-12 {
+        let x = len_sq;
+        let mut y = f32::from_bits(0x5f37_59dfu32.wrapping_sub(x.to_bits() >> 1));
+        y *= 1.5 - 0.5 * x * y * y;
+        y *= 1.5 - 0.5 * x * y * y;
+        Vec3::new(v.x * y, v.y * y, v.z * y)
+    } else {
+        Vec3::ZERO
+    }
+}
+
+/// Fast exponentiation by squaring for Blinn-Phong shininess (`no_std`-safe).
+#[inline]
+fn pow_fast(base: f32, exp: f32) -> f32 {
+    if exp <= 0.0 {
+        return 1.0;
+    }
+    if base <= 0.0 {
+        return 0.0;
+    }
+    let mut e = roundf(exp).clamp(1.0, 1024.0) as u32;
+    let mut b = base;
+    let mut acc = 1.0f32;
+    while e > 0 {
+        if e & 1 == 1 {
+            acc *= b;
+        }
+        b *= b;
+        e >>= 1;
+    }
+    acc
 }
 
 /// Rounds an f32 to the nearest integer (half away from zero), `no_std`-safe.

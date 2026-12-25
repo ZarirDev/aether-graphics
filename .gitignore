@@ -9,4 +9,13 @@
 /out
 
 # Kilo agent planning/session state (not project source)
-.kilo2/
+# .kilo2/
+
+# SDK shared-library artifacts (drag-and-drop binaries)
+*.dll
+*.so
+*.dylib
+*.lib
+*.a
+*.pdb
+*.exp

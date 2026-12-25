@@ -664,6 +664,157 @@ impl Scene {
         }
         submitted
     }
+
+    /// Renders every object with per-fragment Blinn-Phong material shading
+    /// and shadow mapping (2-pass: light-space depth pass, then camera pass
+    /// with 3×3 PCF shadow lookup).
+    ///
+    /// Returns the number of triangles submitted in the camera pass.
+    #[cfg(feature = "std")]
+    pub fn draw_lit_with_shadows(
+        &self,
+        fb: &mut crate::framebuffer::Framebuffer<'_>,
+        depth: &mut crate::depth::DepthBuffer,
+        camera: &Camera,
+        light: &crate::shading::DirectionalLight,
+        shadow_map: &mut crate::shadow::ShadowMap,
+    ) -> usize {
+        // Pass 1: render scene depth from the light's perspective.
+        shadow_map.clear();
+        let light_vp = shadow_map.light_vp();
+        for object in &self.objects {
+            let light_mvp = light_vp * object.transform.matrix();
+            let vertices = object.mesh.vertices();
+            let indices = object.mesh.indices().as_slice();
+            for tri in indices.chunks(3) {
+                if tri.len() < 3 {
+                    break;
+                }
+                let a = light_mvp * crate::math::Vec4::from_point(vertices[tri[0] as usize].position);
+                let b = light_mvp * crate::math::Vec4::from_point(vertices[tri[1] as usize].position);
+                let c = light_mvp * crate::math::Vec4::from_point(vertices[tri[2] as usize].position);
+                shadow_map.rasterize_depth_triangle(a, b, c);
+            }
+        }
+
+        // Pass 2: render scene from the camera with Blinn-Phong shading + PCF shadows.
+        let aspect = fb.width() as f32 / fb.height() as f32;
+        let view_proj = camera.view_projection(aspect);
+        let mut submitted = 0;
+        for object in &self.objects {
+            let model = object.transform.matrix();
+            let mvp = view_proj * model;
+            submitted += draw_mesh_lit(
+                fb,
+                depth,
+                &object.mesh,
+                model,
+                mvp,
+                &object.material,
+                &self.default_texture,
+                light,
+                camera.eye,
+                Some(shadow_map),
+            );
+        }
+        submitted
+    }
+}
+
+/// Computes the world-space normal transformed by the cofactor (inverse-transpose)
+/// of the upper-left 3×3 block of `model`, so non-uniform scaling preserves
+/// perpendicular normals.
+#[cfg(feature = "std")]
+fn transform_normal(model: Mat4, n: Vec3) -> Vec3 {
+    let c = model.cols;
+    let a00 = c[0][0];
+    let a01 = c[1][0];
+    let a02 = c[2][0];
+    let a10 = c[0][1];
+    let a11 = c[1][1];
+    let a12 = c[2][1];
+    let a20 = c[0][2];
+    let a21 = c[1][2];
+    let a22 = c[2][2];
+
+    // Cofactor matrix = det(M) * (M^-1)^T; sign cancels on normalize if det > 0.
+    let c00 = a11 * a22 - a12 * a21;
+    let c01 = -(a10 * a22 - a12 * a20);
+    let c02 = a10 * a21 - a11 * a20;
+    let c10 = -(a01 * a22 - a02 * a21);
+    let c11 = a00 * a22 - a02 * a20;
+    let c12 = -(a00 * a21 - a01 * a20);
+    let c20 = a01 * a12 - a02 * a11;
+    let c21 = -(a00 * a12 - a02 * a10);
+    let c22 = a00 * a11 - a01 * a10;
+
+    let out = Vec3::new(
+        c00 * n.x + c01 * n.y + c02 * n.z,
+        c10 * n.x + c11 * n.y + c12 * n.z,
+        c20 * n.x + c21 * n.y + c22 * n.z,
+    );
+    let len_sq = out.length_squared();
+    if len_sq > 1e-12 {
+        out * inv_sqrt(len_sq)
+    } else {
+        Vec3::ZERO
+    }
+}
+
+/// Rasterizes one mesh with per-fragment Blinn-Phong shading and optional shadow map.
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+fn draw_mesh_lit(
+    fb: &mut crate::framebuffer::Framebuffer<'_>,
+    depth: &mut crate::depth::DepthBuffer,
+    mesh: &Mesh,
+    model: Mat4,
+    mvp: Mat4,
+    material: &Material,
+    fallback: &Texture,
+    light: &crate::shading::DirectionalLight,
+    camera_eye: Vec3,
+    shadow_map: Option<&crate::shadow::ShadowMap>,
+) -> usize {
+    use crate::rasterizer::{LitVertex, Rasterizer};
+
+    let texture = material.texture.as_ref().unwrap_or(fallback);
+    let vertices = mesh.vertices();
+    let indices = mesh.indices().as_slice();
+    let mut rasterizer = Rasterizer::new(depth);
+    let mut submitted = 0;
+
+    let make_vert = |v: MeshVertex| LitVertex {
+        position: mvp * crate::math::Vec4::from_point(v.position),
+        world_pos: model.transform_point(v.position),
+        world_normal: transform_normal(model, v.normal),
+        color: modulate(v.color, material.albedo),
+        uv: v.uv,
+    };
+
+    for tri in indices.chunks(3) {
+        if tri.len() < 3 {
+            break;
+        }
+        let a = make_vert(vertices[tri[0] as usize]);
+        let b = make_vert(vertices[tri[1] as usize]);
+        let c = make_vert(vertices[tri[2] as usize]);
+        rasterizer.draw_triangle_lit(
+            fb,
+            &a,
+            &b,
+            &c,
+            texture,
+            material.specular,
+            material.shininess,
+            light,
+            camera_eye,
+            shadow_map,
+            true,
+        );
+        submitted += 1;
+    }
+    submitted
 }
 
 /// Multiplies two colors per channel (integer multiply, clamped to 8-bit).

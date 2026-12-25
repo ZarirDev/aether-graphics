@@ -76,6 +76,42 @@ impl PointLight {
     }
 }
 
+/// A directional light (e.g. sunlight) with parallel rays coming *from*
+/// `direction` toward the scene (or rather, `to_light = (-direction).normalize()`).
+///
+/// Pairs naturally with an orthographic [`ShadowMap`](crate::shadow::ShadowMap).
+#[derive(Debug, Clone, Copy)]
+pub struct DirectionalLight {
+    /// Direction vector pointing *from* the light toward the scene.
+    pub direction: Vec3,
+    /// Ambient light color/intensity.
+    pub ambient: Color,
+    /// Diffuse light color/intensity.
+    pub diffuse: Color,
+    /// Specular light color/intensity.
+    pub specular: Color,
+}
+
+impl DirectionalLight {
+    /// Creates a new directional light. `direction` points from the light
+    /// toward the scene (e.g. `Vec3::new(-0.5, -1.0, -0.4)` for overhead sunlight).
+    pub const fn new(direction: Vec3, ambient: Color, diffuse: Color, specular: Color) -> Self {
+        Self {
+            direction,
+            ambient,
+            diffuse,
+            specular,
+        }
+    }
+
+    /// Returns the unit vector pointing from a surface *toward* the light source.
+    #[inline]
+    pub fn to_light(&self) -> Vec3 {
+        let neg = Vec3::new(-self.direction.x, -self.direction.y, -self.direction.z);
+        normalize_no_std(&neg)
+    }
+}
+
 /// Computes the diffuse (Lambert) contribution.
 ///
 /// `normal` must be unit length; `to_light` must be the normalized vector
