@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        os: [ ubuntu-latest, windows-latest ]
     steps:
       - uses: actions/checkout@v4
 
@@ -25,40 +25,18 @@ jobs:
       - name: Build release shared library
         run: cargo build --release --features gpu,ffi
 
-      - name: Determine asset filename per platform
-        shell: bash
-        run: |
-          case "${{ runner.os }}" in
-            Linux)  echo "ASSET_NAME=libaether.so"  >> "$GITHUB_ENV" ;;
-            Windows) echo "ASSET_NAME=aether.dll" >> "$GITHUB_ENV" ;;
-            macOS)  echo "ASSET_NAME=libaether.dylib" >> "$GITHUB_ENV" ;;
-          esac
+      - name: Zip the shared library (Linux)
+        if: runner.os == 'Linux'
+        run: zip -j aether-linux.zip target/release/libaether.so
 
-      - name: Zip the shared library
-        shell: bash
-        run: zip -j "aether-${{ runner.os }}.zip" "target/release/$ASSET_NAME"
+      - name: Zip the shared library (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/aether.dll -DestinationPath aether-windows.zip
 
       - name: Upload zip artifact
         uses: actions/upload-artifact@v4
         with:
           name: aether-${{ runner.os }}
-          path: "aether-${{ runner.os }}.zip"
+          path: aether-${{ runner.os }}.zip
           retention-days: 30
-
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      - name: Create release and upload zips
-        uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*.zip
-          generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
