@@ -73,6 +73,7 @@ typedef struct aether_directional_light_t  aether_directional_light_t;
 typedef struct aether_framebuffer_t        aether_framebuffer_t;
 typedef struct aether_depth_buffer_t       aether_depth_buffer_t;
 typedef struct aether_renderer_t           aether_renderer_t;   /* CPU renderer */
+typedef struct aether_shadow_map_t         aether_shadow_map_t;
 typedef struct aether_gpu_context_t        aether_gpu_context_t;
 typedef struct aether_gpu_renderer_t       aether_gpu_renderer_t;
 
@@ -116,6 +117,7 @@ aether_error_t        aether_fb_fill_rect(aether_framebuffer_t* fb, unsigned int
 unsigned int          aether_fb_width(aether_framebuffer_t* fb);
 unsigned int          aether_fb_height(aether_framebuffer_t* fb);
 aether_error_t        aether_fb_save_ppm(aether_framebuffer_t* fb, const char* path);
+const uint32_t*       aether_fb_get_pixels(aether_framebuffer_t* fb);
 
 /* ┌──────────────────────────────────────────────────────────────────────┐ */
 /* │ DepthBuffer                                                          │ */
@@ -128,11 +130,43 @@ aether_error_t         aether_depth_set_depth(aether_depth_buffer_t* d, unsigned
 aether_error_t         aether_depth_get_depth(aether_depth_buffer_t* d, unsigned int x, unsigned int y, float* out);
 
 /* ┌──────────────────────────────────────────────────────────────────────┐ */
+/* │ ShadowMap                                                              │ */
+/* └──────────────────────────────────────────────────────────────────────┘ */
+
+aether_shadow_map_t* aether_shadow_new(unsigned int w, unsigned int h, aether_mat4_t light_vp);
+aether_shadow_map_t* aether_shadow_from_directional_light(
+    unsigned int w, unsigned int h,
+    aether_directional_light_t* light,
+    float center_x, float center_y, float center_z,
+    float half_extent, float distance, float near, float far);
+void                aether_shadow_destroy(aether_shadow_map_t* sm);
+void                aether_shadow_clear(aether_shadow_map_t* sm);
+unsigned int        aether_shadow_width(aether_shadow_map_t* sm);
+unsigned int        aether_shadow_height(aether_shadow_map_t* sm);
+void                aether_shadow_set_bias(aether_shadow_map_t* sm, float bias);
+void                aether_shadow_set_slope_bias(aether_shadow_map_t* sm, float slope_bias);
+void                aether_shadow_rasterize_depth_triangle(
+    aether_shadow_map_t* sm,
+    float v0x, float v0y, float v0z, float v0w,
+    float v1x, float v1y, float v1z, float v1w,
+    float v2x, float v2y, float v2z, float v2w);
+float               aether_shadow_sample_pcf(
+    aether_shadow_map_t* sm,
+    float world_x, float world_y, float world_z, float ndotl);
+
+/* ┌──────────────────────────────────────────────────────────────────────┐ */
 /* │ MeshVertex (POD — passed by value, arrays via pointer+length)        │ */
 /* └──────────────────────────────────────────────────────────────────────┘ */
 
 aether_mesh_vertex_t aether_vertex_new(aether_vec3_t position, aether_vec3_t normal,
                                        aether_vec2_t uv, aether_color_t color);
+
+/// A triangle with per-vertex positions and colors, passed by pointer to
+/// `aether_renderer_draw_triangle`.
+typedef struct aether_triangle_t {
+    aether_vec3_t a, b, c;
+    aether_color_t color_a, color_b, color_c;
+} aether_triangle_t;
 
 /* ┌──────────────────────────────────────────────────────────────────────┐ */
 /* │ Mesh                                                                 │ */
@@ -202,6 +236,10 @@ aether_scene_object_t* aether_scene_object_new(aether_mesh_t* mesh,
                                                aether_transform_t* transform,
                                                aether_material_t* material);
 void                   aether_scene_object_destroy(aether_scene_object_t* obj);
+aether_error_t         aether_scene_object_set_transform(
+    aether_scene_object_t* obj, aether_transform_t* transform);
+aether_error_t         aether_scene_object_set_material(
+    aether_scene_object_t* obj, aether_material_t* material);
 
 /* ┌──────────────────────────────────────────────────────────────────────┐ */
 /* │ Scene                                                                │ */
@@ -212,6 +250,24 @@ void              aether_scene_destroy(aether_scene_t* scene);
 aether_error_t    aether_scene_add(aether_scene_t* scene, aether_scene_object_t* object);
 aether_error_t    aether_scene_clear(aether_scene_t* scene);
 unsigned int      aether_scene_len(aether_scene_t* scene);
+aether_error_t    aether_scene_set_object_transform(
+    aether_scene_t* scene, unsigned int index, aether_transform_t* transform);
+aether_error_t    aether_scene_set_object_material(
+    aether_scene_t* scene, unsigned int index, aether_material_t* material);
+
+unsigned int      aether_scene_draw(
+    aether_scene_t* scene,
+    aether_framebuffer_t* fb,
+    aether_depth_buffer_t* depth,
+    aether_camera_t* camera);
+
+unsigned int      aether_scene_draw_lit_with_shadows(
+    aether_scene_t* scene,
+    aether_framebuffer_t* fb,
+    aether_depth_buffer_t* depth,
+    aether_camera_t* camera,
+    aether_directional_light_t* light,
+    aether_shadow_map_t* shadow_map);
 
 /* ┌──────────────────────────────────────────────────────────────────────┐ */
 /* │ CPU Renderer (renderer::Renderer)                                    │ */
@@ -220,6 +276,12 @@ unsigned int      aether_scene_len(aether_scene_t* scene);
 aether_renderer_t* aether_renderer_new(void);
 void               aether_renderer_destroy(aether_renderer_t* r);
 
+void               aether_renderer_draw_triangle(
+    aether_renderer_t* r,
+    aether_framebuffer_t* fb,
+    aether_depth_buffer_t* depth,
+    const aether_triangle_t* tri);
+
 /* ┌──────────────────────────────────────────────────────────────────────┐ */
 /* │ GPU renderer (requires `gpu` feature; returns NULL/unsupported       │ */
 /* │ if built without GPU support)                                        │ */
@@ -227,7 +289,10 @@ void               aether_renderer_destroy(aether_renderer_t* r);
 
 aether_gpu_context_t*  aether_gpu_ctx_new(void);
 void                   aether_gpu_ctx_destroy(aether_gpu_context_t* ctx);
-const char*            aether_gpu_ctx_adapter_name(aether_gpu_context_t* ctx); /* valid while ctx alive */
+/* Returns a heap-allocated C string owned by the caller. Must be freed
+   with aether_gpu_string_free(). Returns NULL on invalid ctx or error. */
+const char*            aether_gpu_ctx_adapter_name(aether_gpu_context_t* ctx);
+void                   aether_gpu_string_free(char* s);
 
 aether_gpu_renderer_t* aether_gpu_renderer_new(aether_gpu_context_t* ctx,
                                                unsigned int w, unsigned int h,

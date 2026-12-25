@@ -626,6 +626,14 @@ impl Scene {
         self.objects.len()
     }
 
+    /// Returns a mutable reference to the object at `index`, or `None` if out
+    /// of bounds. Allows modifying an object's transform or material after it
+    /// has been added to the scene (note: `scene_add` clones the object, so
+    /// modifying the original handle does not affect the scene's copy).
+    pub fn object_mut(&mut self, index: usize) -> Option<&mut SceneObject> {
+        self.objects.get_mut(index)
+    }
+
     /// Whether the scene has no objects.
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()

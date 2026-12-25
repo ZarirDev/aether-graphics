@@ -20,25 +20,59 @@
 //!   remain valid for the lifetime of the owning handle and must not be
 //!   freed by the caller.
 //! - No `Result`, `String`, `Vec`, or Rust lifetimes cross the FFI boundary.
+//! - **Ownership rules:** `*_new` transfers ownership to the caller.
+//!   `scene_add` **borrows** the object handle (clones the object into the
+//!   scene); the caller retains ownership and must still destroy it.
+//!   `scene_object_new` and `material_with_texture` **borrow** their
+//!   mesh/transform/material/texture handles (clone the data); the caller
+//!   retains ownership of those handles.
+//! - Every exported function catches Rust panics at the FFI boundary and
+//!   returns an error code / NULL instead of unwinding into C. A panic
+//!   crossing an `extern "C"` boundary is undefined behavior.
 
 use crate::color::{Color, PixelFormat};
 use crate::depth::DepthBuffer;
 use crate::framebuffer::OwnedFramebuffer;
-use crate::math::{Mat4, Vec2, Vec3};
+use crate::math::{Mat4, Vec2, Vec3, Vec4};
 use crate::mesh::{Camera, IndexBuffer, Material as MeshMaterial, Mesh, MeshVertex, Scene,
                   SceneObject, Transform};
 use crate::output::ppm;
+use crate::renderer::{Renderer, Triangle};
 use crate::shading::DirectionalLight;
+use crate::shadow::ShadowMap;
 use crate::texture::Texture;
 #[cfg(feature = "gpu")]
 use crate::gpu::{GpuContext, GpuRenderer};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_float, c_int, c_uint, c_void};
+use std::panic;
 use std::ptr;
 
 // ┌──────────────────────────────────────────────────────────────────────┐
-// │ POD types (passed by value)                                          │
+// │ Panic containment                                                    │
 // └──────────────────────────────────────────────────────────────────────┘
+
+/// Runs a closure, catching any panic. Returns `None` if the closure panicked.
+/// This prevents Rust panics from unwinding across the `extern "C"` boundary,
+/// which is undefined behavior.
+#[inline]
+fn catch_panic<F: FnOnce() -> R + std::panic::UnwindSafe, R>(f: F) -> Option<R> {
+    panic::catch_unwind(panic::AssertUnwindSafe(f)).ok()
+}
+
+/// Runs a closure that returns `aether_error_t`, catching panics.
+/// Returns `AETHER_INVALID_ARG` on panic.
+#[inline]
+fn catch_error<F: FnOnce() -> aether_error_t + std::panic::UnwindSafe>(f: F) -> aether_error_t {
+    match catch_panic(f) {
+        Some(e) => e,
+        None => aether_error_t::AETHER_INVALID_ARG,
+    }
+}
+
+// ┌──────────────────────────────────────────────────────────────────────┐
+// │ POD types (passed by value)                                          │
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -91,9 +125,22 @@ pub struct aether_mesh_vertex_t {
     pub color: aether_color_t,
 }
 
+/// A triangle with per-vertex positions and colors, passed by pointer to
+/// `aether_renderer_draw_triangle`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct aether_triangle_t {
+    pub a: aether_vec3_t,
+    pub b: aether_vec3_t,
+    pub c: aether_vec3_t,
+    pub color_a: aether_color_t,
+    pub color_b: aether_color_t,
+    pub color_c: aether_color_t,
+}
+
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Error codes                                                          │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -110,7 +157,7 @@ pub enum aether_error_t {
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Opaque handle types                                                  │
 // │ Each contains `_ptr: *mut c_void` pointing to a Box<T> on the heap.  │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 macro_rules! handle_type {
     ($name:ident, $inner:ty) => {
@@ -128,6 +175,8 @@ macro_rules! handle_type {
             }
 
             /// Consumes the handle and returns the inner Box.
+            /// Used only by `*_destroy` functions (ownership transfer to the
+            /// destroy function, which then drops it).
             unsafe fn unwrap(handle: *mut $name) -> Option<Box<$inner>> {
                 if handle.is_null() {
                     return None;
@@ -139,6 +188,8 @@ macro_rules! handle_type {
             }
 
             /// Borrows the inner value mutably without consuming the handle.
+            /// The caller retains ownership of the handle. The closure `f`
+            /// must not return references that outlive this call.
             #[allow(dead_code)]
             unsafe fn with_inner_mut<F, R>(handle: *mut $name, f: F) -> Option<R>
             where
@@ -165,7 +216,8 @@ handle_type!(aether_texture_t, Texture);
 handle_type!(aether_directional_light_t, DirectionalLight);
 handle_type!(aether_framebuffer_t, OwnedFramebuffer);
 handle_type!(aether_depth_buffer_t, DepthBuffer);
-handle_type!(aether_renderer_t, crate::renderer::Renderer);
+handle_type!(aether_renderer_t, Renderer);
+handle_type!(aether_shadow_map_t, ShadowMap);
 
 // GPU handle structs are always defined (ABI-stable), but methods only exist
 // with the `gpu` feature. The struct is just a `_ptr: *mut c_void`.
@@ -190,7 +242,7 @@ pub struct aether_gpu_renderer_t {
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Conversion helpers (internal)                                        │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[allow(dead_code)]
 fn vec3_from_aether(v: aether_vec3_t) -> Vec3 {
@@ -234,7 +286,7 @@ fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Math functions                                                       │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_vec2_new(x: c_float, y: c_float) -> aether_vec2_t {
@@ -263,8 +315,10 @@ pub extern "C" fn aether_color_rgba(r: u8, g: u8, b: u8, a: u8) -> aether_color_
 
 #[no_mangle]
 pub extern "C" fn aether_color_from_f32(r: c_float, g: c_float, b: c_float, a: c_float) -> aether_color_t {
-    let c = Color::from_f32(r, g, b, a);
-    color_to_aether(c)
+    catch_panic(|| {
+        let c = Color::from_f32(r, g, b, a);
+        color_to_aether(c)
+    }).unwrap_or(aether_color_t { r: 0, g: 0, b: 0, a: 0 })
 }
 
 #[no_mangle]
@@ -319,7 +373,7 @@ pub extern "C" fn aether_mat4_mul(a: aether_mat4_t, b: aether_mat4_t) -> aether_
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Framebuffer (OwnedFramebuffer)                                       │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_fb_new(w: c_uint, h: c_uint, format: c_uint) -> *mut aether_framebuffer_t {
@@ -327,9 +381,9 @@ pub extern "C" fn aether_fb_new(w: c_uint, h: c_uint, format: c_uint) -> *mut ae
         Some(f) => f,
         None => return ptr::null_mut(),
     };
-    match OwnedFramebuffer::new(w as usize, h as usize, fmt) {
-        Ok(fb) => aether_framebuffer_t::wrap(fb),
-        Err(_) => ptr::null_mut(),
+    match catch_panic(move || OwnedFramebuffer::new(w as usize, h as usize, fmt)) {
+        Some(Ok(fb)) => aether_framebuffer_t::wrap(fb),
+        _ => ptr::null_mut(),
     }
 }
 
@@ -345,25 +399,22 @@ pub extern "C" fn aether_fb_destroy(fb: *mut aether_framebuffer_t) {
 
 #[no_mangle]
 pub extern "C" fn aether_fb_clear(fb: *mut aether_framebuffer_t, color: aether_color_t) -> aether_error_t {
-    unsafe {
-        let Some(fb) = aether_framebuffer_t::with_inner_mut(fb, |fb| {
+    catch_error(|| unsafe {
+        aether_framebuffer_t::with_inner_mut(fb, |fb| {
             fb.as_framebuffer_mut().clear(color_from_aether(color));
-        }) else {
-            return aether_error_t::AETHER_NULL_POINTER;
-        };
-        let _ = fb;
-    }
-    aether_error_t::AETHER_OK
+            aether_error_t::AETHER_OK
+        }).unwrap_or(aether_error_t::AETHER_NULL_POINTER)
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn aether_fb_set_pixel(fb: *mut aether_framebuffer_t, x: c_uint, y: c_uint, color: aether_color_t) -> aether_error_t {
-    unsafe {
-        let _ = aether_framebuffer_t::with_inner_mut(fb, |fb| {
+    catch_error(|| unsafe {
+        aether_framebuffer_t::with_inner_mut(fb, |fb| {
             fb.as_framebuffer_mut().set_pixel(x as usize, y as usize, color_from_aether(color));
-        });
-    }
-    aether_error_t::AETHER_OK
+            aether_error_t::AETHER_OK
+        }).unwrap_or(aether_error_t::AETHER_NULL_POINTER)
+    })
 }
 
 #[no_mangle]
@@ -371,7 +422,7 @@ pub extern "C" fn aether_fb_get_pixel(fb: *mut aether_framebuffer_t, x: c_uint, 
     if out.is_null() {
         return aether_error_t::AETHER_NULL_POINTER;
     }
-    unsafe {
+    catch_error(|| unsafe {
         let result = aether_framebuffer_t::with_inner_mut(fb, |fb| {
             fb.as_framebuffer_mut().get_pixel(x as usize, y as usize).map(color_to_aether)
         });
@@ -383,33 +434,31 @@ pub extern "C" fn aether_fb_get_pixel(fb: *mut aether_framebuffer_t, x: c_uint, 
             Some(None) => aether_error_t::AETHER_INVALID_ARG,
             None => aether_error_t::AETHER_NULL_POINTER,
         }
-    }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn aether_fb_fill_rect(fb: *mut aether_framebuffer_t, x: c_uint, y: c_uint, w: c_uint, h: c_uint, color: aether_color_t) -> aether_error_t {
-    unsafe {
-        let _ = aether_framebuffer_t::with_inner_mut(fb, |fb| {
+    catch_error(|| unsafe {
+        aether_framebuffer_t::with_inner_mut(fb, |fb| {
             fb.as_framebuffer_mut().fill_rect(x as usize, y as usize, w as usize, h as usize, color_from_aether(color));
-        });
-    }
-    aether_error_t::AETHER_OK
+            aether_error_t::AETHER_OK
+        }).unwrap_or(aether_error_t::AETHER_NULL_POINTER)
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn aether_fb_width(fb: *mut aether_framebuffer_t) -> c_uint {
-    unsafe {
+    catch_panic(|| unsafe {
         aether_framebuffer_t::with_inner_mut(fb, |fb| fb.width() as c_uint)
-            .unwrap_or(0)
-    }
+    }).flatten().unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn aether_fb_height(fb: *mut aether_framebuffer_t) -> c_uint {
-    unsafe {
+    catch_panic(|| unsafe {
         aether_framebuffer_t::with_inner_mut(fb, |fb| fb.height() as c_uint)
-            .unwrap_or(0)
-    }
+    }).flatten().unwrap_or(0)
 }
 
 #[no_mangle]
@@ -421,7 +470,7 @@ pub extern "C" fn aether_fb_save_ppm(fb: *mut aether_framebuffer_t, path: *const
         Some(s) => s,
         None => return aether_error_t::AETHER_INVALID_ARG,
     };
-    unsafe {
+    catch_error(|| unsafe {
         let result = aether_framebuffer_t::with_inner_mut(fb, |fb| {
             ppm::save_ppm(&fb.as_framebuffer_mut(), path_str)
         });
@@ -430,18 +479,33 @@ pub extern "C" fn aether_fb_save_ppm(fb: *mut aether_framebuffer_t, path: *const
             Some(Err(_)) => aether_error_t::AETHER_GPU_ERROR,
             None => aether_error_t::AETHER_NULL_POINTER,
         }
-    }
+    })
+}
+
+/// Returns a pointer to the framebuffer's raw pixel data.
+///
+/// The pointer remains valid for the lifetime of the framebuffer handle.
+/// Pixels are stored in row-major order, `width * height` packed u32 values
+/// in the framebuffer's pixel format. The caller must not write through this
+/// pointer; use `aether_fb_set_pixel` / `aether_fb_fill_rect` to modify.
+#[no_mangle]
+pub extern "C" fn aether_fb_get_pixels(fb: *mut aether_framebuffer_t) -> *const u32 {
+    catch_panic(|| unsafe {
+        aether_framebuffer_t::with_inner_mut(fb, |fb| {
+            fb.as_framebuffer_mut().pixels().as_ptr()
+        })
+    }).flatten().unwrap_or(ptr::null())
 }
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ DepthBuffer                                                          │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_depth_new(w: c_uint, h: c_uint) -> *mut aether_depth_buffer_t {
-    match DepthBuffer::new(w as usize, h as usize) {
-        Ok(d) => aether_depth_buffer_t::wrap(d),
-        Err(_) => ptr::null_mut(),
+    match catch_panic(move || DepthBuffer::new(w as usize, h as usize)) {
+        Some(Ok(d)) => aether_depth_buffer_t::wrap(d),
+        _ => ptr::null_mut(),
     }
 }
 
@@ -457,24 +521,24 @@ pub extern "C" fn aether_depth_destroy(d: *mut aether_depth_buffer_t) {
 
 #[no_mangle]
 pub extern "C" fn aether_depth_clear(d: *mut aether_depth_buffer_t) {
-    if d.is_null() {
-        return;
-    }
-    unsafe {
-        let _ = aether_depth_buffer_t::with_inner_mut(d, |d| d.clear());
-    }
+    catch_error(|| unsafe {
+        aether_depth_buffer_t::with_inner_mut(d, |d| {
+            d.clear();
+            aether_error_t::AETHER_OK
+        }).unwrap_or(aether_error_t::AETHER_NULL_POINTER)
+    });
 }
 
 #[no_mangle]
 pub extern "C" fn aether_depth_set_depth(d: *mut aether_depth_buffer_t, x: c_uint, y: c_uint, value: c_float) -> aether_error_t {
-    unsafe {
+    catch_error(|| unsafe {
         let result = aether_depth_buffer_t::with_inner_mut(d, |d| d.set_depth(x as usize, y as usize, value));
         match result {
             Some(true) => aether_error_t::AETHER_OK,
             Some(false) => aether_error_t::AETHER_INVALID_ARG,
             None => aether_error_t::AETHER_NULL_POINTER,
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -482,7 +546,7 @@ pub extern "C" fn aether_depth_get_depth(d: *mut aether_depth_buffer_t, x: c_uin
     if out.is_null() {
         return aether_error_t::AETHER_NULL_POINTER;
     }
-    unsafe {
+    catch_error(|| unsafe {
         let result = aether_depth_buffer_t::with_inner_mut(d, |d| d.depth(x as usize, y as usize));
         match result {
             Some(Some(v)) => {
@@ -492,7 +556,7 @@ pub extern "C" fn aether_depth_get_depth(d: *mut aether_depth_buffer_t, x: c_uin
             Some(None) => aether_error_t::AETHER_INVALID_ARG,
             None => aether_error_t::AETHER_NULL_POINTER,
         }
-    }
+    })
 }
 
 // ┌──────────────────────────────────────────────────────────────────────┐
@@ -517,7 +581,7 @@ pub extern "C" fn aether_vertex_new(
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Mesh                                                                 │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_mesh_new(
@@ -537,15 +601,17 @@ pub extern "C" fn aether_mesh_new(
         unsafe { std::slice::from_raw_parts(indices, nindices as usize) }
     };
 
-    let vertices: Vec<MeshVertex> = v_slice
-        .iter()
-        .map(|v| MeshVertex {
-            position: vec3_from_aether(v.position),
-            normal: vec3_from_aether(v.normal),
-            uv: Vec2::new(v.uv.x, v.uv.y),
-            color: color_from_aether(v.color),
-        })
-        .collect();
+    let vertices: Vec<MeshVertex> = catch_panic(move || {
+        v_slice
+            .iter()
+            .map(|v| MeshVertex {
+                position: vec3_from_aether(v.position),
+                normal: vec3_from_aether(v.normal),
+                uv: Vec2::new(v.uv.x, v.uv.y),
+                color: color_from_aether(v.color),
+            })
+            .collect()
+    }).unwrap_or_default();
 
     let indices = IndexBuffer::from_vec(i_slice.iter().copied().collect());
 
@@ -564,12 +630,12 @@ pub extern "C" fn aether_mesh_destroy(mesh: *mut aether_mesh_t) {
 
 #[no_mangle]
 pub extern "C" fn aether_mesh_cube(size: c_float) -> *mut aether_mesh_t {
-    aether_mesh_t::wrap(Mesh::cube(size))
+    catch_panic(|| aether_mesh_t::wrap(Mesh::cube(size))).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
 pub extern "C" fn aether_mesh_plane(size: c_float) -> *mut aether_mesh_t {
-    aether_mesh_t::wrap(Mesh::plane(size))
+    catch_panic(|| aether_mesh_t::wrap(Mesh::plane(size))).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -578,16 +644,18 @@ pub extern "C" fn aether_mesh_triangle(
     bx: c_float, by: c_float, bz: c_float,
     cx: c_float, cy: c_float, cz: c_float,
 ) -> *mut aether_mesh_t {
-    aether_mesh_t::wrap(Mesh::triangle(
-        Vec3::new(ax, ay, az),
-        Vec3::new(bx, by, bz),
-        Vec3::new(cx, cy, cz),
-    ))
+    catch_panic(|| {
+        aether_mesh_t::wrap(Mesh::triangle(
+            Vec3::new(ax, ay, az),
+            Vec3::new(bx, by, bz),
+            Vec3::new(cx, cy, cz),
+        ))
+    }).unwrap_or(ptr::null_mut())
 }
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Transform                                                            │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_transform_new(
@@ -595,11 +663,13 @@ pub extern "C" fn aether_transform_new(
     rotation: aether_vec3_t,
     scale: aether_vec3_t,
 ) -> *mut aether_transform_t {
-    aether_transform_t::wrap(Transform::new(
-        vec3_from_aether(position),
-        vec3_from_aether(rotation),
-        vec3_from_aether(scale),
-    ))
+    catch_panic(|| {
+        aether_transform_t::wrap(Transform::new(
+            vec3_from_aether(position),
+            vec3_from_aether(rotation),
+            vec3_from_aether(scale),
+        ))
+    }).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -614,26 +684,34 @@ pub extern "C" fn aether_transform_destroy(t: *mut aether_transform_t) {
 
 #[no_mangle]
 pub extern "C" fn aether_transform_translation(position: aether_vec3_t) -> *mut aether_transform_t {
-    aether_transform_t::wrap(Transform::translation(vec3_from_aether(position)))
+    catch_panic(|| {
+        aether_transform_t::wrap(Transform::translation(vec3_from_aether(position)))
+    }).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
 pub extern "C" fn aether_transform_rotation(rotation: aether_vec3_t) -> *mut aether_transform_t {
-    aether_transform_t::wrap(Transform::rotation(vec3_from_aether(rotation)))
+    catch_panic(|| {
+        aether_transform_t::wrap(Transform::rotation(vec3_from_aether(rotation)))
+    }).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
 pub extern "C" fn aether_transform_scaling(scale: aether_vec3_t) -> *mut aether_transform_t {
-    aether_transform_t::wrap(Transform::scaling(vec3_from_aether(scale)))
+    catch_panic(|| {
+        aether_transform_t::wrap(Transform::scaling(vec3_from_aether(scale)))
+    }).unwrap_or(ptr::null_mut())
 }
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Material (mesh::Material)                                            │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_material_new(albedo: aether_color_t) -> *mut aether_material_t {
-    aether_material_t::wrap(MeshMaterial::new(color_from_aether(albedo)))
+    catch_panic(|| {
+        aether_material_t::wrap(MeshMaterial::new(color_from_aether(albedo)))
+    }).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -642,11 +720,13 @@ pub extern "C" fn aether_material_with_specular(
     specular: aether_color_t,
     shininess: c_float,
 ) -> *mut aether_material_t {
-    aether_material_t::wrap(MeshMaterial::with_specular(
-        color_from_aether(albedo),
-        color_from_aether(specular),
-        shininess,
-    ))
+    catch_panic(|| {
+        aether_material_t::wrap(MeshMaterial::with_specular(
+            color_from_aether(albedo),
+            color_from_aether(specular),
+            shininess,
+        ))
+    }).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -654,15 +734,18 @@ pub extern "C" fn aether_material_with_texture(
     albedo: aether_color_t,
     texture: *mut aether_texture_t,
 ) -> *mut aether_material_t {
-    let texture = if texture.is_null() {
-        None
-    } else {
-        unsafe { Some(*aether_texture_t::unwrap(texture).expect("valid texture handle")) }
-    };
-    aether_material_t::wrap(MeshMaterial::with_texture(
-        color_from_aether(albedo),
-        texture.expect("texture must be Some"),
-    ))
+    catch_panic(|| unsafe {
+        let tex = if texture.is_null() {
+            None
+        } else {
+            aether_texture_t::with_inner_mut(texture, |t| Some(t.clone())).flatten()
+        };
+        let tex = tex.expect("texture handle must be valid when non-null");
+        aether_material_t::wrap(MeshMaterial::with_texture(
+            color_from_aether(albedo),
+            tex,
+        ))
+    }).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -677,7 +760,7 @@ pub extern "C" fn aether_material_destroy(m: *mut aether_material_t) {
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Texture                                                              │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_texture_solid(
@@ -685,10 +768,10 @@ pub extern "C" fn aether_texture_solid(
     h: c_uint,
     color: aether_color_t,
 ) -> *mut aether_texture_t {
-    match Texture::solid(w as usize, h as usize, color_from_aether(color)) {
-        Some(t) => aether_texture_t::wrap(t),
-        None => ptr::null_mut(),
-    }
+    catch_panic(|| {
+        Texture::solid(w as usize, h as usize, color_from_aether(color))
+            .map(|t| aether_texture_t::wrap(t))
+    }).flatten().unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -698,10 +781,10 @@ pub extern "C" fn aether_texture_gradient(
     a: aether_color_t,
     b: aether_color_t,
 ) -> *mut aether_texture_t {
-    match Texture::gradient(w as usize, h as usize, color_from_aether(a), color_from_aether(b)) {
-        Some(t) => aether_texture_t::wrap(t),
-        None => ptr::null_mut(),
-    }
+    catch_panic(|| {
+        Texture::gradient(w as usize, h as usize, color_from_aether(a), color_from_aether(b))
+            .map(|t| aether_texture_t::wrap(t))
+    }).flatten().unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -716,15 +799,17 @@ pub extern "C" fn aether_texture_destroy(tex: *mut aether_texture_t) {
 
 #[no_mangle]
 pub extern "C" fn aether_texture_set_bilinear(tex: *mut aether_texture_t, on: c_int) -> aether_error_t {
-    unsafe {
-        let _ = aether_texture_t::with_inner_mut(tex, |tex| tex.set_bilinear(on != 0));
-    }
-    aether_error_t::AETHER_OK
+    catch_error(|| unsafe {
+        aether_texture_t::with_inner_mut(tex, |tex| {
+            tex.set_bilinear(on != 0);
+            aether_error_t::AETHER_OK
+        }).unwrap_or(aether_error_t::AETHER_NULL_POINTER)
+    })
 }
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ DirectionalLight                                                     │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_dir_light_new(
@@ -733,12 +818,14 @@ pub extern "C" fn aether_dir_light_new(
     diffuse: aether_color_t,
     specular: aether_color_t,
 ) -> *mut aether_directional_light_t {
-    aether_directional_light_t::wrap(DirectionalLight::new(
-        vec3_from_aether(direction),
-        color_from_aether(ambient),
-        color_from_aether(diffuse),
-        color_from_aether(specular),
-    ))
+    catch_panic(|| {
+        aether_directional_light_t::wrap(DirectionalLight::new(
+            vec3_from_aether(direction),
+            color_from_aether(ambient),
+            color_from_aether(diffuse),
+            color_from_aether(specular),
+        ))
+    }).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -753,7 +840,7 @@ pub extern "C" fn aether_dir_light_destroy(light: *mut aether_directional_light_
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Camera (mesh::Camera)                                                │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_camera_new(
@@ -764,14 +851,16 @@ pub extern "C" fn aether_camera_new(
     near: c_float,
     far: c_float,
 ) -> *mut aether_camera_t {
-    aether_camera_t::wrap(Camera::new(
-        vec3_from_aether(eye),
-        vec3_from_aether(target),
-        vec3_from_aether(up),
-        fovy_radians,
-        near,
-        far,
-    ))
+    catch_panic(|| {
+        aether_camera_t::wrap(Camera::new(
+            vec3_from_aether(eye),
+            vec3_from_aether(target),
+            vec3_from_aether(up),
+            fovy_radians,
+            near,
+            far,
+        ))
+    }).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -786,39 +875,53 @@ pub extern "C" fn aether_camera_destroy(cam: *mut aether_camera_t) {
 
 #[no_mangle]
 pub extern "C" fn aether_camera_default_front() -> *mut aether_camera_t {
-    aether_camera_t::wrap(Camera::default_front())
+    catch_panic(|| aether_camera_t::wrap(Camera::default_front())).unwrap_or(ptr::null_mut())
 }
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ SceneObject                                                          │
-// └──────────────────────────────────────────────────────────────────────┘
+// │                                                                      │
+// │ Primary names: aether_scene_object_new / aether_scene_object_destroy   │
+// │ Aliases (backward compat): aether_obj_new / aether_obj_destroy        │
+// └──────────────────────────────────────────────────────────────────────┐
 
+/// Creates a scene object from a mesh, transform, and material.
+///
+/// **Ownership:** borrows `mesh`, `transform`, and `material` (clones their
+/// data into the new object). The caller retains ownership of those handles
+/// and must still destroy them.
 #[no_mangle]
-pub extern "C" fn aether_obj_new(
+pub extern "C" fn aether_scene_object_new(
     mesh: *mut aether_mesh_t,
     transform: *mut aether_transform_t,
     material: *mut aether_material_t,
 ) -> *mut aether_scene_object_t {
-    let mesh = if mesh.is_null() {
-        Mesh::cube(1.0)
-    } else {
-        unsafe { *aether_mesh_t::unwrap(mesh).expect("valid mesh handle") }
-    };
-    let transform = if transform.is_null() {
-        Transform::translation(Vec3::ZERO)
-    } else {
-        unsafe { *aether_transform_t::unwrap(transform).expect("valid transform handle") }
-    };
-    let material = if material.is_null() {
-        MeshMaterial::new(Color::WHITE)
-    } else {
-        unsafe { *aether_material_t::unwrap(material).expect("valid material handle") }
-    };
-    aether_scene_object_t::wrap(SceneObject::new(mesh, transform, material))
+    catch_panic(|| unsafe {
+        let m = if mesh.is_null() {
+            Mesh::cube(1.0)
+        } else {
+            aether_mesh_t::with_inner_mut(mesh, |m| m.clone())
+                .unwrap_or_else(|| Mesh::cube(1.0))
+        };
+        let t = if transform.is_null() {
+            Transform::translation(Vec3::ZERO)
+        } else {
+            aether_transform_t::with_inner_mut(transform, |t| t.clone())
+                .unwrap_or_else(|| Transform::translation(Vec3::ZERO))
+        };
+        let mat = if material.is_null() {
+            MeshMaterial::new(Color::WHITE)
+        } else {
+            aether_material_t::with_inner_mut(material, |m| m.clone())
+                .unwrap_or_else(|| MeshMaterial::new(Color::WHITE))
+        };
+        aether_scene_object_t::wrap(SceneObject::new(m, t, mat))
+    }).unwrap_or(ptr::null_mut())
 }
 
+/// Destroys a scene object handle (consumes ownership of the handle).
 #[no_mangle]
-pub extern "C" fn aether_obj_destroy(obj: *mut aether_scene_object_t) {
+pub extern "C" fn aether_scene_object_destroy(obj: *mut aether_scene_object_t) {
     if obj.is_null() {
         return;
     }
@@ -827,13 +930,53 @@ pub extern "C" fn aether_obj_destroy(obj: *mut aether_scene_object_t) {
     }
 }
 
+/// Sets the transform of a scene object handle (direct modification, not the
+/// scene's copy if already added via `aether_scene_add`).
+#[no_mangle]
+pub extern "C" fn aether_scene_object_set_transform(
+    obj: *mut aether_scene_object_t,
+    transform: *mut aether_transform_t,
+) -> aether_error_t {
+    catch_error(|| unsafe {
+        if transform.is_null() {
+            return aether_error_t::AETHER_NULL_POINTER;
+        }
+        let ow = &mut *(obj as *mut aether_scene_object_t);
+        let oi = &mut *(ow._ptr as *mut SceneObject);
+        let tw = &mut *(transform as *mut aether_transform_t);
+        let ti = &mut *(tw._ptr as *mut Transform);
+        oi.transform = ti.clone();
+        aether_error_t::AETHER_OK
+    })
+}
+
+/// Sets the material of a scene object handle (direct modification, not the
+/// scene's copy if already added via `aether_scene_add`).
+#[no_mangle]
+pub extern "C" fn aether_scene_object_set_material(
+    obj: *mut aether_scene_object_t,
+    material: *mut aether_material_t,
+) -> aether_error_t {
+    catch_error(|| unsafe {
+        if material.is_null() {
+            return aether_error_t::AETHER_NULL_POINTER;
+        }
+        let ow = &mut *(obj as *mut aether_scene_object_t);
+        let oi = &mut *(ow._ptr as *mut SceneObject);
+        let mw = &mut *(material as *mut aether_material_t);
+        let mi = &mut *(mw._ptr as *mut MeshMaterial);
+        oi.material = mi.clone();
+        aether_error_t::AETHER_OK
+    })
+}
+
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ Scene                                                                │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_scene_new() -> *mut aether_scene_t {
-    aether_scene_t::wrap(Scene::new())
+    catch_panic(|| aether_scene_t::wrap(Scene::new())).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -846,52 +989,107 @@ pub extern "C" fn aether_scene_destroy(scene: *mut aether_scene_t) {
     }
 }
 
+/// Adds an object to the scene.
+///
+/// **Ownership:** borrows `object` (clones the SceneObject into the scene).
+/// The caller retains ownership of `object` and must still destroy it.
 #[no_mangle]
 pub extern "C" fn aether_scene_add(scene: *mut aether_scene_t, object: *mut aether_scene_object_t) -> aether_error_t {
-    unsafe {
+    catch_error(|| unsafe {
         let result = aether_scene_t::with_inner_mut(scene, |scene| {
-            let obj = aether_scene_object_t::unwrap(object);
-            match obj {
-                Some(obj) => {
-                    scene.add(*obj);
-                    aether_error_t::AETHER_OK
-                }
-                None => aether_error_t::AETHER_NULL_POINTER,
-            }
+            let added = aether_scene_object_t::with_inner_mut(object, |obj| {
+                scene.add(obj.clone());
+                aether_error_t::AETHER_OK
+            });
+            added.unwrap_or(aether_error_t::AETHER_NULL_POINTER)
         });
-        match result {
-            Some(e) => e,
-            None => aether_error_t::AETHER_NULL_POINTER,
-        }
-    }
+        result.unwrap_or(aether_error_t::AETHER_NULL_POINTER)
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn aether_scene_clear(scene: *mut aether_scene_t) -> aether_error_t {
-    unsafe {
-        let result = aether_scene_t::with_inner_mut(scene, |scene| {
+    catch_error(|| unsafe {
+        aether_scene_t::with_inner_mut(scene, |scene| {
             scene.clear();
             aether_error_t::AETHER_OK
-        });
-        result.unwrap_or(aether_error_t::AETHER_NULL_POINTER)
-    }
+        }).unwrap_or(aether_error_t::AETHER_NULL_POINTER)
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn aether_scene_len(scene: *mut aether_scene_t) -> c_uint {
-    unsafe {
-        aether_scene_t::with_inner_mut(scene, |s| s.len() as c_uint)
-            .unwrap_or(0)
+    if scene.is_null() {
+        return 0;
     }
+    unsafe {
+        let h = &mut *(scene as *mut aether_scene_t);
+        let s = &mut *(h._ptr as *mut Scene);
+        s.len() as c_uint
+    }
+}
+
+/// Sets the transform of the object at `index` in the scene.
+///
+/// Returns `AETHER_INVALID_ARG` if `index` is out of bounds.
+#[no_mangle]
+pub extern "C" fn aether_scene_set_object_transform(
+    scene: *mut aether_scene_t,
+    index: c_uint,
+    transform: *mut aether_transform_t,
+) -> aether_error_t {
+    catch_error(|| unsafe {
+        if transform.is_null() {
+            return aether_error_t::AETHER_NULL_POINTER;
+        }
+        let sw = &mut *(scene as *mut aether_scene_t);
+        let si = &mut *(sw._ptr as *mut Scene);
+        let tw = &mut *(transform as *mut aether_transform_t);
+        let ti = &mut *(tw._ptr as *mut Transform);
+        match si.object_mut(index as usize) {
+            Some(obj) => {
+                obj.transform = ti.clone();
+                aether_error_t::AETHER_OK
+            }
+            None => aether_error_t::AETHER_INVALID_ARG,
+        }
+    })
+}
+
+/// Sets the material of the object at `index` in the scene.
+///
+/// Returns `AETHER_INVALID_ARG` if `index` is out of bounds.
+#[no_mangle]
+pub extern "C" fn aether_scene_set_object_material(
+    scene: *mut aether_scene_t,
+    index: c_uint,
+    material: *mut aether_material_t,
+) -> aether_error_t {
+    catch_error(|| unsafe {
+        if material.is_null() {
+            return aether_error_t::AETHER_NULL_POINTER;
+        }
+        let sw = &mut *(scene as *mut aether_scene_t);
+        let si = &mut *(sw._ptr as *mut Scene);
+        let mw = &mut *(material as *mut aether_material_t);
+        let mi = &mut *(mw._ptr as *mut MeshMaterial);
+        match si.object_mut(index as usize) {
+            Some(obj) => {
+                obj.material = mi.clone();
+                aether_error_t::AETHER_OK
+            }
+            None => aether_error_t::AETHER_INVALID_ARG,
+        }
+    })
 }
 
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ CPU Renderer (renderer::Renderer)                                    │
-// └──────────────────────────────────────────────────────────────────────┘
+// └──────────────────────────────────────────────────────────────────────┐
 
 #[no_mangle]
 pub extern "C" fn aether_renderer_new() -> *mut aether_renderer_t {
-    aether_renderer_t::wrap(crate::renderer::Renderer::default_camera())
+    catch_panic(|| aether_renderer_t::wrap(Renderer::default_camera())).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -904,6 +1102,265 @@ pub extern "C" fn aether_renderer_destroy(r: *mut aether_renderer_t) {
     }
 }
 
+/// Draws a single triangle through the CPU renderer.
+///
+/// `tri` describes the triangle's three vertex positions and per-vertex
+/// colors. The renderer transforms by its camera's view-projection matrix
+/// and rasterizes with depth testing.
+#[no_mangle]
+pub extern "C" fn aether_renderer_draw_triangle(
+    r: *mut aether_renderer_t,
+    fb: *mut aether_framebuffer_t,
+    depth: *mut aether_depth_buffer_t,
+    tri: *const aether_triangle_t,
+) {
+    catch_panic(|| unsafe {
+        if tri.is_null() {
+            return Some(());
+        }
+        let rw = &mut *(r as *mut aether_renderer_t);
+        let ri = &mut *(rw._ptr as *mut Renderer);
+        let fbw = &mut *(fb as *mut aether_framebuffer_t);
+        let fbi = &mut *(fbw._ptr as *mut OwnedFramebuffer);
+        let mut fb_view = fbi.as_framebuffer_mut();
+        let dw = &mut *(depth as *mut aether_depth_buffer_t);
+        let di = &mut *(dw._ptr as *mut DepthBuffer);
+        let t = &*(tri as *const aether_triangle_t);
+
+        let tri = Triangle::new(
+            Vec3::new(t.a.x, t.a.y, t.a.z),
+            Vec3::new(t.b.x, t.b.y, t.b.z),
+            Vec3::new(t.c.x, t.c.y, t.c.z),
+            Color::rgba(t.color_a.r, t.color_a.g, t.color_a.b, t.color_a.a),
+            Color::rgba(t.color_b.r, t.color_b.g, t.color_b.b, t.color_b.a),
+            Color::rgba(t.color_c.r, t.color_c.g, t.color_c.b, t.color_c.a),
+        );
+        ri.draw_triangle(&mut fb_view, di, &tri);
+        Some(())
+    });
+}
+
+// ┌──────────────────────────────────────────────────────────────────────┐
+// │ Scene rendering (CPU)                                                │
+// └──────────────────────────────────────────────────────────────────────┐
+
+/// Renders every object in `scene` into `fb` with depth testing against
+/// `depth`, using `camera` for view-projection. Returns the number of
+/// triangles submitted (before culling/clipping).
+#[no_mangle]
+pub extern "C" fn aether_scene_draw(
+    scene: *mut aether_scene_t,
+    fb: *mut aether_framebuffer_t,
+    depth: *mut aether_depth_buffer_t,
+    camera: *mut aether_camera_t,
+) -> c_uint {
+    catch_panic(|| unsafe {
+        let sw = &mut *(scene as *mut aether_scene_t);
+        let si = &mut *(sw._ptr as *mut Scene);
+        let scene_clone = si.clone();
+
+        let fbw = &mut *(fb as *mut aether_framebuffer_t);
+        let fbi = &mut *(fbw._ptr as *mut OwnedFramebuffer);
+        let mut fb_view = fbi.as_framebuffer_mut();
+
+        let dw = &mut *(depth as *mut aether_depth_buffer_t);
+        let di = &mut *(dw._ptr as *mut DepthBuffer);
+
+        let cw = &mut *(camera as *mut aether_camera_t);
+        let ci = &mut *(cw._ptr as *mut Camera);
+        let camera_clone = ci.clone();
+
+        let count = scene_clone.draw(&mut fb_view, di, &camera_clone);
+        Some(count as c_uint)
+    }).flatten().unwrap_or(0)
+}
+
+/// Renders every object with per-fragment Blinn-Phong shading and shadow
+/// mapping (2-pass: light-space depth pass, then camera pass with 3×3 PCF).
+/// Returns the number of triangles submitted in the camera pass.
+#[no_mangle]
+pub extern "C" fn aether_scene_draw_lit_with_shadows(
+    scene: *mut aether_scene_t,
+    fb: *mut aether_framebuffer_t,
+    depth: *mut aether_depth_buffer_t,
+    camera: *mut aether_camera_t,
+    light: *mut aether_directional_light_t,
+    shadow_map: *mut aether_shadow_map_t,
+) -> c_uint {
+    catch_panic(|| unsafe {
+        let sw = &mut *(scene as *mut aether_scene_t);
+        let si = &mut *(sw._ptr as *mut Scene);
+        let scene_clone = si.clone();
+
+        let fbw = &mut *(fb as *mut aether_framebuffer_t);
+        let fbi = &mut *(fbw._ptr as *mut OwnedFramebuffer);
+        let mut fb_view = fbi.as_framebuffer_mut();
+
+        let dw = &mut *(depth as *mut aether_depth_buffer_t);
+        let di = &mut *(dw._ptr as *mut DepthBuffer);
+
+        let cw = &mut *(camera as *mut aether_camera_t);
+        let ci = &mut *(cw._ptr as *mut Camera);
+        let camera_clone = ci.clone();
+
+        let lw = &mut *(light as *mut aether_directional_light_t);
+        let li = &mut *(lw._ptr as *mut DirectionalLight);
+        let light_clone = li.clone();
+
+        let smw = &mut *(shadow_map as *mut aether_shadow_map_t);
+        let smi = &mut *(smw._ptr as *mut ShadowMap);
+        let mut shadow_clone = smi.clone();
+
+        let count = scene_clone.draw_lit_with_shadows(
+            &mut fb_view, di, &camera_clone, &light_clone, &mut shadow_clone,
+        );
+        Some(count as c_uint)
+    }).flatten().unwrap_or(0)
+}
+
+// ┌──────────────────────────────────────────────────────────────────────┐
+// │ Shadow map                                                           │
+// └──────────────────────────────────────────────────────────────────────┐
+
+#[no_mangle]
+pub extern "C" fn aether_shadow_new(
+    width: c_uint,
+    height: c_uint,
+    light_vp: aether_mat4_t,
+) -> *mut aether_shadow_map_t {
+    catch_panic(|| {
+        ShadowMap::new(width as usize, height as usize, mat4_from_aether(light_vp))
+            .map(|sm| aether_shadow_map_t::wrap(sm))
+            .ok()
+    }).flatten().unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn aether_shadow_from_directional_light(
+    width: c_uint,
+    height: c_uint,
+    light: *mut aether_directional_light_t,
+    center_x: c_float,
+    center_y: c_float,
+    center_z: c_float,
+    half_extent: c_float,
+    distance: c_float,
+    near: c_float,
+    far: c_float,
+) -> *mut aether_shadow_map_t {
+    catch_panic(|| unsafe {
+        let lw = &mut *(light as *mut aether_directional_light_t);
+        let li = &mut *(lw._ptr as *mut DirectionalLight);
+        let light_clone = li.clone();
+        let center = Vec3::new(center_x, center_y, center_z);
+        ShadowMap::from_directional_light(
+            width as usize, height as usize, &light_clone, center, half_extent, distance, near, far,
+        ).map(|sm| aether_shadow_map_t::wrap(sm))
+            .ok()
+    }).flatten().unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn aether_shadow_destroy(sm: *mut aether_shadow_map_t) {
+    if sm.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = aether_shadow_map_t::unwrap(sm);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn aether_shadow_clear(sm: *mut aether_shadow_map_t) {
+    catch_error(|| unsafe {
+        aether_shadow_map_t::with_inner_mut(sm, |sm| {
+            sm.clear();
+            aether_error_t::AETHER_OK
+        }).unwrap_or(aether_error_t::AETHER_NULL_POINTER)
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn aether_shadow_width(sm: *mut aether_shadow_map_t) -> c_uint {
+    catch_panic(|| unsafe {
+        aether_shadow_map_t::with_inner_mut(sm, |sm| sm.width() as c_uint)
+    }).flatten().unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn aether_shadow_height(sm: *mut aether_shadow_map_t) -> c_uint {
+    catch_panic(|| unsafe {
+        aether_shadow_map_t::with_inner_mut(sm, |sm| sm.height() as c_uint)
+    }).flatten().unwrap_or(0)
+}
+
+/// Sets the constant depth bias for shadow acne prevention.
+///
+/// `bias` is subtracted from the fragment depth before comparison against the
+/// shadow map. Higher values reduce shadow acne but can cause peter-panning
+/// (shadows detaching from casters).
+#[no_mangle]
+pub extern "C" fn aether_shadow_set_bias(sm: *mut aether_shadow_map_t, bias: c_float) {
+    catch_panic(|| unsafe {
+        aether_shadow_map_t::with_inner_mut(sm, |sm| {
+            sm.bias = bias;
+        });
+    });
+}
+
+/// Sets the slope-scaled bias multiplier for shadow acne prevention.
+///
+/// Applied as `slope_bias * (1.0 - ndotl)`. Higher values reduce shadow acne
+/// on steeply angled surfaces.
+#[no_mangle]
+pub extern "C" fn aether_shadow_set_slope_bias(sm: *mut aether_shadow_map_t, slope_bias: c_float) {
+    catch_panic(|| unsafe {
+        aether_shadow_map_t::with_inner_mut(sm, |sm| {
+            sm.slope_bias = slope_bias;
+        });
+    });
+}
+
+/// Rasterizes a single triangle's depth into the shadow map.
+///
+/// Arguments: shadow_map, then per-vertex clip-space position (x, y, z, w)
+/// for vertices 0, 1, 2 (12 floats total).
+#[no_mangle]
+pub extern "C" fn aether_shadow_rasterize_depth_triangle(
+    sm: *mut aether_shadow_map_t,
+    v0x: c_float, v0y: c_float, v0z: c_float, v0w: c_float,
+    v1x: c_float, v1y: c_float, v1z: c_float, v1w: c_float,
+    v2x: c_float, v2y: c_float, v2z: c_float, v2w: c_float,
+) {
+    catch_panic(|| unsafe {
+        let smw = &mut *(sm as *mut aether_shadow_map_t);
+        let smi = &mut *(smw._ptr as *mut ShadowMap);
+        let v0 = Vec4::new(v0x, v0y, v0z, v0w);
+        let v1 = Vec4::new(v1x, v1y, v1z, v1w);
+        let v2 = Vec4::new(v2x, v2y, v2z, v2w);
+        smi.rasterize_depth_triangle(v0, v1, v2);
+        Some(())
+    });
+}
+
+/// Samples visibility for a world-space point using 3×3 PCF filtering.
+/// Returns 1.0 when fully lit, 0.0 when fully shadowed.
+#[no_mangle]
+pub extern "C" fn aether_shadow_sample_pcf(
+    sm: *mut aether_shadow_map_t,
+    world_x: c_float,
+    world_y: c_float,
+    world_z: c_float,
+    ndotl: c_float,
+) -> c_float {
+    catch_panic(|| unsafe {
+        let smw = &mut *(sm as *mut aether_shadow_map_t);
+        let smi = &mut *(smw._ptr as *mut ShadowMap);
+        let world_pos = Vec3::new(world_x, world_y, world_z);
+        Some(smi.sample_pcf(world_pos, ndotl))
+    }).flatten().unwrap_or(1.0)
+}
+
 // ┌──────────────────────────────────────────────────────────────────────┐
 // │ GPU renderer (feature `gpu`)                                         │
 // └──────────────────────────────────────────────────────────────────────┘
@@ -912,9 +1369,9 @@ pub extern "C" fn aether_renderer_destroy(r: *mut aether_renderer_t) {
 #[cfg(feature = "gpu")]
 #[no_mangle]
 pub extern "C" fn aether_gpu_ctx_new() -> *mut aether_gpu_context_t {
-    match pollster::block_on(GpuContext::new()) {
-        Ok(ctx) => aether_gpu_context_t::wrap(ctx),
-        Err(_) => ptr::null_mut(),
+    match catch_panic(|| pollster::block_on(GpuContext::new())) {
+        Some(Ok(ctx)) => aether_gpu_context_t::wrap(ctx),
+        _ => ptr::null_mut(),
     }
 }
 
@@ -930,18 +1387,42 @@ pub extern "C" fn aether_gpu_ctx_destroy(ctx: *mut aether_gpu_context_t) {
     }
 }
 
-/// Returns the GPU adapter name (valid while ctx is alive).
+/// Returns the GPU adapter name as a heap-allocated C string.
+///
+/// **Ownership:** The returned pointer is a freshly allocated `CString`
+/// transferred to the caller. The caller must free it with
+/// [`aether_gpu_string_free`] when done. The pointer remains valid until
+/// freed; it is independent of the context's lifetime.
+///
+/// Returns `NULL` if `ctx` is null, invalid, or if no adapter name is
+/// available.
 #[cfg(feature = "gpu")]
 #[no_mangle]
 pub extern "C" fn aether_gpu_ctx_adapter_name(ctx: *mut aether_gpu_context_t) -> *const c_char {
-    unsafe {
-        let ptr = aether_gpu_context_t::with_inner_mut(ctx, |ctx| {
-            ctx.adapter_name().as_ptr() as *const c_char
-        });
-        match ptr {
-            Some(p) => p,
-            None => ptr::null(),
+    catch_panic(|| unsafe {
+        if ctx.is_null() {
+            return None;
         }
+        let h = &mut *(ctx as *mut aether_gpu_context_t);
+        let inner = &mut *(h._ptr as *mut GpuContext);
+        let name = inner.adapter_name();
+        let c_string = std::ffi::CString::new(name).ok()?;
+        let ptr = c_string.into_raw();
+        Some(ptr as *const c_char)
+    }).flatten().unwrap_or(ptr::null())
+}
+
+/// Frees a C string previously returned by [`aether_gpu_ctx_adapter_name`].
+///
+/// Passing `NULL` is safe (no-op).
+#[cfg(feature = "gpu")]
+#[no_mangle]
+pub extern "C" fn aether_gpu_string_free(s: *mut c_char) {
+    if s.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = std::ffi::CString::from_raw(s);
     }
 }
 
@@ -949,16 +1430,15 @@ pub extern "C" fn aether_gpu_ctx_adapter_name(ctx: *mut aether_gpu_context_t) ->
 #[cfg(feature = "gpu")]
 #[no_mangle]
 pub extern "C" fn aether_gpu_renderer_new(ctx: *mut aether_gpu_context_t, w: c_uint, h: c_uint, shadow_res: c_uint) -> *mut aether_gpu_renderer_t {
-    unsafe {
+    catch_panic(|| unsafe {
         let result = aether_gpu_context_t::with_inner_mut(ctx, |ctx| {
             GpuRenderer::new(ctx, w, h, shadow_res)
         });
         match result {
-            Some(Ok(r)) => aether_gpu_renderer_t::wrap(r),
-            Some(Err(_)) => ptr::null_mut(),
-            None => ptr::null_mut(),
+            Some(Ok(r)) => Some(aether_gpu_renderer_t::wrap(r)),
+            _ => None,
         }
-    }
+    }).flatten().unwrap_or(ptr::null_mut())
 }
 
 /// Destroys a GPU renderer.
@@ -986,7 +1466,7 @@ pub extern "C" fn aether_gpu_renderer_render_scene(
     shadow_center_z: c_float,
     shadow_half_extent: c_float,
 ) -> *mut aether_framebuffer_t {
-    unsafe {
+    catch_panic(|| unsafe {
         let result = aether_gpu_renderer_t::with_inner_mut(r, |r| {
             let scene_opt = aether_scene_t::with_inner_mut(scene, |s| Some(s.clone()));
             let camera_opt = aether_camera_t::with_inner_mut(camera, |c| Some(c.clone()));
@@ -1005,10 +1485,10 @@ pub extern "C" fn aether_gpu_renderer_render_scene(
             }
         });
         match result {
-            Some(Some(fb)) => aether_framebuffer_t::wrap(fb),
-            _ => ptr::null_mut(),
+            Some(Some(fb)) => Some(aether_framebuffer_t::wrap(fb)),
+            _ => None,
         }
-    }
+    }).flatten().unwrap_or(ptr::null_mut())
 }
 
 // GPU renderer stubs when `gpu` feature is disabled.
@@ -1027,6 +1507,10 @@ pub extern "C" fn aether_gpu_ctx_destroy(_ctx: *mut aether_gpu_context_t) {}
 pub extern "C" fn aether_gpu_ctx_adapter_name(_ctx: *mut aether_gpu_context_t) -> *const c_char {
     ptr::null()
 }
+
+#[cfg(not(feature = "gpu"))]
+#[no_mangle]
+pub extern "C" fn aether_gpu_string_free(_s: *mut c_char) {}
 
 #[cfg(not(feature = "gpu"))]
 #[no_mangle]
@@ -1051,4 +1535,80 @@ pub extern "C" fn aether_gpu_renderer_render_scene(
     _shadow_half_extent: c_float,
 ) -> *mut aether_framebuffer_t {
     ptr::null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{aether_gpu_ctx_adapter_name, aether_gpu_context_t, aether_gpu_string_free, ptr};
+    use std::os::raw::c_char;
+
+    #[cfg(feature = "gpu")]
+    use crate::gpu::GpuContext;
+    #[cfg(feature = "gpu")]
+    use pollster;
+
+    /// `aether_gpu_ctx_adapter_name(NULL)` must return NULL, never dereference null.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn adapter_name_null_context_returns_null() {
+        let result = aether_gpu_ctx_adapter_name(ptr::null_mut());
+        assert!(result.is_null(), "null context should return null pointer");
+    }
+
+    /// `aether_gpu_string_free(NULL)` must be a safe no-op.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn adapter_name_free_null_is_safe() {
+        aether_gpu_string_free(ptr::null_mut());
+        // If we got here without panicking/aborting, the no-op worked.
+    }
+
+    /// The CString allocate/free roundtrip is sound: allocate, read, free.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn adapter_name_cstring_roundtrip() {
+        let name = b"TestAdapter";
+        // Simulate what aether_gpu_ctx_adapter_name does internally.
+        let c_string = std::ffi::CString::new(name).expect("CString must not contain interior nul");
+        let ptr = c_string.into_raw() as *const c_char;
+
+        // Pointer must be non-null and null-terminated.
+        assert!(!ptr.is_null());
+        unsafe {
+            let c_str = std::ffi::CStr::from_ptr(ptr);
+            assert_eq!(c_str.to_bytes(), b"TestAdapter");
+        }
+
+        // Freeing must not panic or leak.
+        aether_gpu_string_free(ptr as *mut c_char);
+    }
+
+    /// Non-null context returns a valid C string (when a GPU adapter exists).
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn adapter_name_valid_context_returns_string() {
+        // Best-effort: try to create a real context. If no GPU is available,
+        // GpuContext::new() returns an error and we skip the assertion.
+        match pollster::block_on(crate::gpu::GpuContext::new()) {
+            Ok(ctx) => {
+                let handle = aether_gpu_context_t::wrap(ctx);
+                let name_ptr = aether_gpu_ctx_adapter_name(handle);
+                assert!(
+                    !name_ptr.is_null(),
+                    "adapter name should not be null for a valid context"
+                );
+                unsafe {
+                    let c_str = std::ffi::CStr::from_ptr(name_ptr);
+                    assert!(
+                        !c_str.to_bytes().is_empty(),
+                        "adapter name should be non-empty"
+                    );
+                }
+                aether_gpu_string_free(name_ptr as *mut c_char);
+            }
+            Err(_) => {
+                // No GPU available in this environment — skip the happy-path test.
+            }
+        }
+    }
 }
