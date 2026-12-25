@@ -4,7 +4,7 @@ This document describes **exactly what the Aether engine can do today**, as
 implemented and verified. It is not organized by roadmap phase; it is a complete
 inventory of capabilities, the public API behind each, and the known limitations.
 
-**Status at time of writing:** 51 unit tests passing (`cargo test`), all feature
+**Status at time of writing:** 75 unit tests passing (`cargo test`), all feature
 configurations build (`std` default, `alloc`-only, and pure `no_std`), and all
 bundled examples compile and run. Where a capability is missing or partial, it is
 called out explicitly rather than implied.
@@ -234,14 +234,19 @@ cargo run --example phase6
 
 ## 14. Testing & verification
 
-- 51 unit tests pass by default; the suite covers color pack/unpack across all
+- 75 unit tests pass by default; the suite covers color pack/unpack across all
   formats, framebuffer stride/padding and clipping, 2D line/triangle rasterization
   (including clipping and degenerate cases), 3D perspective-correct color with
   varying `w` (regression-guarded), Z-buffer depth testing, lighting terms,
   texture bilinear vs nearest and UV wrapping, `Mat3`/`Mat4` transforms,
   `TileIterator` coverage/clamping (including a negative-origin overflow fix),
   and the `Renderer` facade (shaded output, depth occlusion, padded stride).
-- Verified builds: default (`std`), `alloc`-only, and pure `no_std`.
+- Phase 10 validation tests (std-gated): perspective-correct UV mapping verified
+  against an independent manual computation, near-plane clipping (fully-in-front,
+  behind-near, straddle), depth occlusion draw-order independence, deterministic
+  rendering, and 300-triangle stress test without panic or out-of-bounds writes.
+- Verified builds: default (`std`: 75 tests), `alloc`-only (42 tests), and pure
+  `no_std` (19 tests).
 - Example outputs are written to `out/` (git-ignored).
 
 ---
@@ -252,21 +257,12 @@ To be precise about what the engine does **not** yet do:
 
 - **No mipmapping** — `Texture` supports nearest and bilinear sampling only
   (no mip levels, no anisotropic filtering).
-- **No texture sampling wired into the 3D rasterizer** — `Vertex.uv` and the
-  interpolation math exist, but the rasterizer does not yet sample a `Texture`
-  per-fragment; texture mapping is demonstrated via `shading`/example-level
-  blending (phase4) rather than a built-in sampler path.
 - **No lighting/surface models beyond point lights + Lambert/Phong/Blinn-Phong** —
   no directional/spot lights, no PBR, no shadow maps.
-- **No backface culling, no scissor/clipping planes beyond framebuffer bounds** —
-  clipping is screen-space (framebuffer bounds) only; no near-plane clipping,
-  no arbitrary clip rectangles.
 - **No multisampling/anti-aliasing**, no depth textures, no stencil.
 - **No SIMD vectorization or multithreading** yet — `perf` provides tooling and
   tiling structures, but the rasterizers are scalar single-threaded. (Phase 5 is
   infrastructure, not yet applied acceleration.)
-- **Mesh/index buffers** — `mesh::Mesh`, `MeshVertex`, `IndexBuffer` introduced in Phase 8 (cube, plane, from_triangles, hand-built quads).
-- **Scene management** — `mesh::Scene`, `SceneObject`, `Transform`, `Material`, `Camera` render multi-object scenes with depth testing and backface culling.
 - **`Mat3::rotation` and camera/projection matrices that need trig/sqrt
   (`look_at`, `perspective`, `Vec3::length/normalize`) are `std`-gated**; the
   `no_std` core provides orthographic projection and translation/scale but not
@@ -288,7 +284,7 @@ To be precise about what the engine does **not** yet do:
 | 2D affine transforms (`Mat3`) | ✅ | `math` |
 | Lambert / Phong / Blinn-Phong shading | ✅ | `shading` / alloc |
 | Textures (nearest/bilinear, wrap) | ✅ | `texture` / alloc |
-| Texture sampling in rasterizer | ⚠️ partial (UV interpolate; sampler not wired) | `rasterizer` + `texture` |
+| Texture sampling in rasterizer | ✅ | `rasterizer` + `texture` / alloc |
 | Mipmapping / anisotropic filtering | ❌ | — |
 | Stable render facade, output decoupled | ✅ | `renderer` / std |
 | Tiled traversal, timing, benchmarks | ✅ (infrastructure) | `perf` / std |

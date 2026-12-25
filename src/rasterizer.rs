@@ -47,6 +47,23 @@ impl<'a> Rasterizer<'a> {
         v1: &Vertex,
         v2: &Vertex,
     ) {
+        // Clip against the near plane, producing zero, one, or two triangles.
+        let mut clipped: [(Vertex, Vertex, Vertex); 2] = [(*v0, *v1, *v2), (*v0, *v1, *v2)];
+        let n = clip_near_plane(v0, v1, v2, &mut clipped);
+        for i in 0..n {
+            let (t0, t1, t2) = clipped[i];
+            self.draw_untextured_triangle(fb, &t0, &t1, &t2);
+        }
+    }
+
+    /// Core untextured triangle rasterization after near-plane clipping.
+    fn draw_untextured_triangle(
+        &mut self,
+        fb: &mut Framebuffer<'_>,
+        v0: &Vertex,
+        v1: &Vertex,
+        v2: &Vertex,
+    ) {
         // Project each vertex from clip space to screen space.
         let p0 = match Self::project(fb, v0) {
             Some(p) => p,
@@ -101,12 +118,13 @@ impl<'a> Rasterizer<'a> {
                 let w1 = edge(p1, p2, ScreenPoint::new(x, y));
                 let w2 = edge(p2, p0, ScreenPoint::new(x, y));
 
-                // Barycentric coordinates. Dividing by the signed area handles
+                // Barycentric coordinates: each edge function gives the weight
+                // for the opposite vertex. Dividing by the signed area handles
                 // both CW and CCW winding consistently.
                 let area_f = e01_p2 as f32;
-                let b0 = w0 as f32 / area_f;
-                let b1 = w1 as f32 / area_f;
-                let b2 = w2 as f32 / area_f;
+                let b0 = w1 as f32 / area_f; // opposite edge (p1, p2) -> vertex 0
+                let b1 = w2 as f32 / area_f; // opposite edge (p2, p0) -> vertex 1
+                let b2 = w0 as f32 / area_f; // opposite edge (p0, p1) -> vertex 2
 
                 if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
                     continue; // Outside the triangle
@@ -125,13 +143,13 @@ impl<'a> Rasterizer<'a> {
                 let b = (b0 * cow0.2 + b1 * cow1.2 + b2 * cow2.2) * w_recip;
                 let a = (b0 * cow0.3 + b1 * cow1.3 + b2 * cow2.3) * w_recip;
 
-                // The interpolated components are in [0, 255]; convert to
-                // normalized [0, 1] for Color::from_f32.
+                // The interpolated components are in [0, 255]; round to avoid
+                // truncation artifacts (e.g. 81.99999 -> 81).
                 let color = Color::rgba(
-                    r.clamp(0.0, 255.0) as u8,
-                    g.clamp(0.0, 255.0) as u8,
-                    b.clamp(0.0, 255.0) as u8,
-                    a.clamp(0.0, 255.0) as u8,
+                    roundf(r).clamp(0.0, 255.0) as u8,
+                    roundf(g).clamp(0.0, 255.0) as u8,
+                    roundf(b).clamp(0.0, 255.0) as u8,
+                    roundf(a).clamp(0.0, 255.0) as u8,
                 );
 
                 // NDC depth is linear in screen space for standard projections.
@@ -245,9 +263,9 @@ impl<'a> Rasterizer<'a> {
                 let w1 = edge(p1, p2, ScreenPoint::new(x, y));
                 let w2 = edge(p2, p0, ScreenPoint::new(x, y));
                 let area_f = area2 as f32;
-                let b0 = w0 as f32 / area_f;
-                let b1 = w1 as f32 / area_f;
-                let b2 = w2 as f32 / area_f;
+                let b0 = w1 as f32 / area_f; // opposite edge (p1, p2) -> vertex 0
+                let b1 = w2 as f32 / area_f; // opposite edge (p2, p0) -> vertex 1
+                let b2 = w0 as f32 / area_f; // opposite edge (p0, p1) -> vertex 2
                 if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
                     continue;
                 }
@@ -404,17 +422,13 @@ fn clip_near_plane(
                     p.position.w + t * (q.position.w - p.position.w),
                 ),
                 color: Color::rgba(
-                    (p.color.r as f32 + t * (q.color.r as f32 - p.color.r as f32))
-                        .round()
+                    roundf(p.color.r as f32 + t * (q.color.r as f32 - p.color.r as f32))
                         .clamp(0.0, 255.0) as u8,
-                    (p.color.g as f32 + t * (q.color.g as f32 - p.color.g as f32))
-                        .round()
+                    roundf(p.color.g as f32 + t * (q.color.g as f32 - p.color.g as f32))
                         .clamp(0.0, 255.0) as u8,
-                    (p.color.b as f32 + t * (q.color.b as f32 - p.color.b as f32))
-                        .round()
+                    roundf(p.color.b as f32 + t * (q.color.b as f32 - p.color.b as f32))
                         .clamp(0.0, 255.0) as u8,
-                    (p.color.a as f32 + t * (q.color.a as f32 - p.color.a as f32))
-                        .round()
+                    roundf(p.color.a as f32 + t * (q.color.a as f32 - p.color.a as f32))
                         .clamp(0.0, 255.0) as u8,
                 ),
                 uv: Vec2::new(
@@ -693,6 +707,413 @@ mod tests {
             }
         }
         assert!(nonblack > 0, "clipped straddling triangle should leave a visible front part");
+    }
+
+    /// Projects a clip-space vertex to screen-space floating-point coordinates
+    /// (no rounding), plus NDC depth. Independent re-implementation for test use.
+    #[cfg(feature = "std")]
+    fn project_f32(clip: &Vec4, width: usize, height: usize) -> Option<(f32, f32, f32)> {
+        if clip.w == 0.0 {
+            return None;
+        }
+        let inv_w = 1.0 / clip.w;
+        let ndc_x = clip.x * inv_w;
+        let ndc_y = clip.y * inv_w;
+        let ndc_z = clip.z * inv_w;
+        let sx = (ndc_x + 1.0) * 0.5 * width as f32;
+        let sy = (1.0 - ndc_y) * 0.5 * height as f32;
+        Some((sx, sy, ndc_z))
+    }
+
+    /// Barycentric coordinates of point `p` wrt triangle `(a, b, c)` in 2D.
+    /// Returns `None` for degenerate (zero-area) triangles.
+    #[cfg(feature = "std")]
+    fn bary2(
+        p: (f32, f32),
+        a: (f32, f32),
+        b: (f32, f32),
+        c: (f32, f32),
+    ) -> Option<(f32, f32, f32)> {
+        let (px, py) = p;
+        let (ax, ay) = a;
+        let (bx, by) = b;
+        let (cx, cy) = c;
+        let denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+        if denom.abs() < 1e-12 {
+            return None;
+        }
+        let b0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / denom;
+        let b1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / denom;
+        let b2 = 1.0 - b0 - b1;
+        Some((b0, b1, b2))
+    }
+
+    /// Phase 10: perspective-correct UV interpolation matches an independent
+    /// manual computation. Renders a textured triangle over a horizontal
+    /// gradient and compares the center pixel to the hand-computed
+    /// perspective-correct sample (not linear interpolation).
+    #[test]
+    #[cfg(feature = "std")]
+    fn textured_perspective_correct_uv_matches_manual() {
+        // Horizontal gradient texture: red channel = column * 85 (0, 85, 170, 255).
+        let mut pixels = Vec::new();
+        for _y in 0..4 {
+            for x in 0..4 {
+                pixels.push(Color::rgb(x as u8 * 85, 0, 0));
+            }
+        }
+        let mut texture = Texture::new(4, 4, pixels).unwrap();
+        texture.set_bilinear(true);
+
+        // v0 and v1 share depth z=0 (same w); v2 is closer at z=3 (different w),
+        // so perspective-correct interpolation of uv.x at the center differs
+        // from linear interpolation.
+        let v0 = Vertex {
+            position: clip(Vec3::new(-2.0, -2.0, 0.0)),
+            color: Color::WHITE,
+            uv: Vec2::new(0.0, 0.0),
+        };
+        let v1 = Vertex {
+            position: clip(Vec3::new(2.0, -2.0, 0.0)),
+            color: Color::WHITE,
+            uv: Vec2::new(1.0, 0.0),
+        };
+        let v2 = Vertex {
+            position: clip(Vec3::new(0.0, 2.0, 3.0)),
+            color: Color::WHITE,
+            uv: Vec2::new(0.0, 1.0),
+        };
+
+        let mut backing = [0u32; 640 * 360];
+        let mut fb = Framebuffer::from_slice(&mut backing, 640, 360, 640, PixelFormat::Argb8888).unwrap();
+        let mut depth = crate::depth::DepthBuffer::new(640, 360).unwrap();
+        {
+            let mut r = Rasterizer::new(&mut depth);
+            r.draw_triangle_textured(&mut fb, &v0, &v1, &v2, &texture, false);
+        }
+        let rendered = fb.get_pixel(320, 180).expect("center pixel covered");
+
+        // Independent perspective-correct computation at screen center (320, 180).
+        let p0 = project_f32(&v0.position, 640, 360).expect("v0 projects");
+        let p1 = project_f32(&v1.position, 640, 360).expect("v1 projects");
+        let p2 = project_f32(&v2.position, 640, 360).expect("v2 projects");
+        let (b0, b1, b2) = bary2(
+            (320.0, 180.0),
+            (p0.0, p0.1),
+            (p1.0, p1.1),
+            (p2.0, p2.1),
+        )
+        .expect("center inside triangle");
+        let inv_w0 = 1.0 / v0.position.w;
+        let inv_w1 = 1.0 / v1.position.w;
+        let inv_w2 = 1.0 / v2.position.w;
+        let denom = b0 * inv_w0 + b1 * inv_w1 + b2 * inv_w2;
+        let u = (b0 * v0.uv.x * inv_w0 + b1 * v1.uv.x * inv_w1 + b2 * v2.uv.x * inv_w2) / denom;
+        let v = (b0 * v0.uv.y * inv_w0 + b1 * v1.uv.y * inv_w1 + b2 * v2.uv.y * inv_w2) / denom;
+
+        let expected = texture.sample(u, v);
+        assert!(
+            (rendered.r as i32 - expected.r as i32).abs() <= 6,
+            "perspective-correct UV mismatch: rendered r={}, expected r={} (u={:.4}, v={:.4})",
+            rendered.r,
+            expected.r,
+            u,
+            v
+        );
+    }
+
+    /// Phase 10: a triangle fully in front of the camera renders normally
+    /// (complement to the behind-near and straddle clipping tests).
+    #[test]
+    #[cfg(feature = "std")]
+    fn clipping_fully_in_front_renders() {
+        let texture = Texture::solid(4, 4, Color::RED).unwrap();
+        let tri = [
+            Vertex {
+                position: clip(Vec3::new(-1.0, -1.0, 0.0)),
+                color: Color::WHITE,
+                uv: Vec2::ZERO,
+            },
+            Vertex {
+                position: clip(Vec3::new(1.0, -1.0, 0.0)),
+                color: Color::WHITE,
+                uv: Vec2::ZERO,
+            },
+            Vertex {
+                position: clip(Vec3::new(0.0, 1.0, 0.0)),
+                color: Color::WHITE,
+                uv: Vec2::ZERO,
+            },
+        ];
+        let mut backing = [0u32; 640 * 360];
+        let mut fb = Framebuffer::from_slice(&mut backing, 640, 360, 640, PixelFormat::Argb8888).unwrap();
+        let mut depth = crate::depth::DepthBuffer::new(640, 360).unwrap();
+        let mut r = Rasterizer::new(&mut depth);
+        r.draw_triangle_textured(&mut fb, &tri[0], &tri[1], &tri[2], &texture, false);
+        assert_eq!(
+            fb.get_pixel(320, 180).unwrap().r,
+            255,
+            "fully-in-front triangle should render red at center"
+        );
+    }
+
+    /// Phase 10: depth occlusion is draw-order independent — the nearer
+    /// surface wins whether drawn first or second.
+    #[test]
+    #[cfg(feature = "std")]
+    fn depth_occlusion_draw_order_independence() {
+        let texture = Texture::solid(4, 4, Color::WHITE).unwrap();
+        // Far triangle (red) at world z = -1 (farther from camera at z=5).
+        let far = [
+            Vertex {
+                position: clip(Vec3::new(-2.0, -2.0, -1.0)),
+                color: Color::RED,
+                uv: Vec2::ZERO,
+            },
+            Vertex {
+                position: clip(Vec3::new(2.0, -2.0, -1.0)),
+                color: Color::RED,
+                uv: Vec2::ZERO,
+            },
+            Vertex {
+                position: clip(Vec3::new(0.0, 2.0, -1.0)),
+                color: Color::RED,
+                uv: Vec2::ZERO,
+            },
+        ];
+        // Near triangle (blue) at world z = +1 (closer to camera).
+        let near = [
+            Vertex {
+                position: clip(Vec3::new(-0.5, -0.5, 1.0)),
+                color: Color::BLUE,
+                uv: Vec2::ZERO,
+            },
+            Vertex {
+                position: clip(Vec3::new(0.5, -0.5, 1.0)),
+                color: Color::BLUE,
+                uv: Vec2::ZERO,
+            },
+            Vertex {
+                position: clip(Vec3::new(0.0, 0.5, 1.0)),
+                color: Color::BLUE,
+                uv: Vec2::ZERO,
+            },
+        ];
+        let render_both = |first: &[Vertex; 3], second: &[Vertex; 3]| -> Color {
+            let mut backing = [0u32; 640 * 360];
+            let mut fb = Framebuffer::from_slice(&mut backing, 640, 360, 640, PixelFormat::Argb8888).unwrap();
+            let mut depth = crate::depth::DepthBuffer::new(640, 360).unwrap();
+            fb.clear(Color::BLACK);
+            depth.clear();
+            let mut r = Rasterizer::new(&mut depth);
+            r.draw_triangle_textured(&mut fb, &first[0], &first[1], &first[2], &texture, false);
+            r.draw_triangle_textured(&mut fb, &second[0], &second[1], &second[2], &texture, false);
+            fb.get_pixel(320, 180).expect("center pixel covered")
+        };
+        let far_then_near = render_both(&far, &near);
+        let near_then_far = render_both(&near, &far);
+        assert_eq!(far_then_near.b, 255, "near blue should win when drawn second");
+        assert_eq!(far_then_near.r, 0);
+        assert_eq!(near_then_far.b, 255, "near blue should win even when drawn first");
+        assert_eq!(near_then_far.r, 0);
+    }
+
+    /// Phase 10: rendering is deterministic — the same scene twice produces
+    /// byte-identical pixel buffers (no uninitialized memory, no ordering bugs).
+    #[test]
+    #[cfg(feature = "std")]
+    fn rendering_is_deterministic() {
+        let texture = Texture::solid(4, 4, Color::WHITE).unwrap();
+        let tris = [
+            (
+                clip(Vec3::new(-2.0, -2.0, 0.0)),
+                clip(Vec3::new(2.0, -2.0, 0.0)),
+                clip(Vec3::new(0.0, 2.0, 0.0)),
+            ),
+            (
+                clip(Vec3::new(-1.0, -1.0, 2.0)),
+                clip(Vec3::new(1.0, -1.0, 2.0)),
+                clip(Vec3::new(0.0, 1.0, 2.0)),
+            ),
+        ];
+        let colors = [Color::RED, Color::BLUE];
+        let uvs = [
+            (Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)),
+            (Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)),
+        ];
+        let render = |tris: &[(Vec4, Vec4, Vec4)],
+                      colors: &[Color],
+                      uvs: &[(Vec2, Vec2, Vec2)]|
+              -> Vec<u32> {
+            let mut backing = [0u32; 640 * 360];
+            let mut fb =
+                Framebuffer::from_slice(&mut backing, 640, 360, 640, PixelFormat::Argb8888).unwrap();
+            let mut depth = crate::depth::DepthBuffer::new(640, 360).unwrap();
+            fb.clear(Color::BLACK);
+            depth.clear();
+            let mut r = Rasterizer::new(&mut depth);
+            for i in 0..tris.len() {
+                let (p0, p1, p2) = tris[i];
+                let (u0, u1, u2) = uvs[i];
+                r.draw_triangle_textured(
+                    &mut fb,
+                    &Vertex {
+                        position: p0,
+                        color: colors[i],
+                        uv: u0,
+                    },
+                    &Vertex {
+                        position: p1,
+                        color: colors[i],
+                        uv: u1,
+                    },
+                    &Vertex {
+                        position: p2,
+                        color: colors[i],
+                        uv: u2,
+                    },
+                    &texture,
+                    false,
+                );
+            }
+            fb.pixels().to_vec()
+        };
+        let buf1 = render(&tris, &colors, &uvs);
+        let buf2 = render(&tris, &colors, &uvs);
+        assert_eq!(buf1, buf2, "rendering must be deterministic");
+    }
+
+    /// Phase 10: stress test — rendering a few hundred pseudo-random triangles
+    /// must not panic or write out of bounds.
+    #[test]
+    #[cfg(feature = "std")]
+    fn stress_many_triangles_no_panic() {
+        let mut backing = [0u32; 640 * 360];
+        let mut fb = Framebuffer::from_slice(&mut backing, 640, 360, 640, PixelFormat::Argb8888).unwrap();
+        let mut depth = crate::depth::DepthBuffer::new(640, 360).unwrap();
+        fb.clear(Color::BLACK);
+        depth.clear();
+        let mut r = Rasterizer::new(&mut depth);
+
+        // Deterministic pseudo-random sequence (LCG), no `std` RNG required.
+        let mut seed: u32 = 0x1234_5678;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(1_103_515_245)
+                .wrapping_add(12_345);
+            ((seed >> 16) as f32) / 65536.0
+        };
+
+        for _ in 0..300 {
+            let w = 1.0 + next();
+            let p0 = Vec4::new(
+                next() * 4.0 - 2.0,
+                next() * 4.0 - 2.0,
+                -next() * 3.0 - 0.5,
+                w.abs().max(0.1),
+            );
+            let p1 = Vec4::new(
+                next() * 4.0 - 2.0,
+                next() * 4.0 - 2.0,
+                -next() * 3.0 - 0.5,
+                w.abs().max(0.1),
+            );
+            let p2 = Vec4::new(
+                next() * 4.0 - 2.0,
+                next() * 4.0 - 2.0,
+                -next() * 3.0 - 0.5,
+                w.abs().max(0.1),
+            );
+            r.draw_triangle(
+                &mut fb,
+                &Vertex {
+                    position: p0,
+                    color: Color::WHITE,
+                    uv: Vec2::ZERO,
+                },
+                &Vertex {
+                    position: p1,
+                    color: Color::WHITE,
+                    uv: Vec2::ZERO,
+                },
+                &Vertex {
+                    position: p2,
+                    color: Color::WHITE,
+                    uv: Vec2::ZERO,
+                },
+            );
+        }
+        // Every pixel must hold a valid packed color (black or written).
+        for &packed in fb.pixels() {
+            let c = Color::unpack(packed, PixelFormat::Argb8888);
+            let _ = (c.r, c.g, c.b, c.a);
+        }
+    }
+
+    /// Regression test: near each corner of an asymmetric triangle with distinct
+    /// colors, UVs, and depths, the rasterized attributes must match that corner's
+    /// vertex (guards against cyclic barycentric weight permutation).
+    #[test]
+    #[cfg(feature = "std")]
+    fn barycentric_attributes_match_each_corner() {
+        let mut backing = [0u32; 320 * 240];
+        let mut fb =
+            Framebuffer::from_slice(&mut backing, 320, 240, 320, PixelFormat::Argb8888).unwrap();
+        let mut depth = crate::depth::DepthBuffer::new(320, 240).unwrap();
+        let tex = Texture::solid(2, 2, Color::WHITE).unwrap();
+
+        let v0 = Vertex {
+            position: clip(Vec3::new(-1.8, -1.2, 0.0)),
+            color: Color::RED,
+            uv: Vec2::new(0.0, 0.0),
+        };
+        let v1 = Vertex {
+            position: clip(Vec3::new(1.6, -1.0, 1.5)),
+            color: Color::GREEN,
+            uv: Vec2::new(1.0, 0.0),
+        };
+        let v2 = Vertex {
+            position: clip(Vec3::new(-0.4, 1.4, -0.8)),
+            color: Color::BLUE,
+            uv: Vec2::new(0.0, 1.0),
+        };
+
+        let sample_near = |fb: &Framebuffer<'_>, d: &crate::depth::DepthBuffer, v: &Vertex, centroid: (f32, f32)| -> (Color, f32) {
+            let p = project_f32(&v.position, 320, 240).unwrap();
+            // Step slightly inward from the corner toward the centroid.
+            let sx = (p.0 + 0.05 * (centroid.0 - p.0)).round() as usize;
+            let sy = (p.1 + 0.05 * (centroid.1 - p.1)).round() as usize;
+            (fb.get_pixel(sx, sy).unwrap(), d.depth(sx, sy).unwrap())
+        };
+
+        let p0 = project_f32(&v0.position, 320, 240).unwrap();
+        let p1 = project_f32(&v1.position, 320, 240).unwrap();
+        let p2 = project_f32(&v2.position, 320, 240).unwrap();
+        let centroid = ((p0.0 + p1.0 + p2.0) / 3.0, (p0.1 + p1.1 + p2.1) / 3.0);
+
+        for textured in [false, true] {
+            fb.clear(Color::BLACK);
+            depth.clear();
+            {
+                let mut r = Rasterizer::new(&mut depth);
+                if textured {
+                    r.draw_triangle_textured(&mut fb, &v0, &v1, &v2, &tex, false);
+                } else {
+                    r.draw_triangle(&mut fb, &v0, &v1, &v2);
+                }
+            }
+
+            let (c0, z0) = sample_near(&fb, &depth, &v0, centroid);
+            let (c1, z1) = sample_near(&fb, &depth, &v1, centroid);
+            let (c2, z2) = sample_near(&fb, &depth, &v2, centroid);
+
+            assert!(c0.r > 200 && c0.g < 50 && c0.b < 50, "corner 0 should be red, got {c0:?}");
+            assert!(c1.g > 200 && c1.r < 50 && c1.b < 50, "corner 1 should be green, got {c1:?}");
+            assert!(c2.b > 200 && c2.r < 50 && c2.g < 50, "corner 2 should be blue, got {c2:?}");
+
+            // v1 is closest (z=1.5), v0 is middle (z=0.0), v2 is farthest (z=-0.8).
+            assert!(z1 < z0 && z0 < z2, "expected z1 < z0 < z2, got {z1}, {z0}, {z2}");
+        }
     }
 }
 

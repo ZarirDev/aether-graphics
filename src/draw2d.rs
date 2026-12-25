@@ -107,12 +107,13 @@ pub fn draw_triangle(
             let w1 = edge(p1, p2, Point::new(x, y));
             let w2 = edge(p2, p0, Point::new(x, y));
 
-            // Barycentric coordinates (dividing by signed area handles both
-            // CW and CCW winding consistently).
+            // Barycentric coordinates: each edge function gives the weight for
+            // the opposite vertex. Dividing by signed area handles both CW and
+            // CCW winding consistently.
             let area_f = e01_p2 as f32;
-            let b0 = w0 as f32 / area_f;
-            let b1 = w1 as f32 / area_f;
-            let b2 = w2 as f32 / area_f;
+            let b0 = w1 as f32 / area_f; // opposite edge (p1, p2) -> vertex 0
+            let b1 = w2 as f32 / area_f; // opposite edge (p2, p0) -> vertex 1
+            let b2 = w0 as f32 / area_f; // opposite edge (p0, p1) -> vertex 2
 
             if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
                 continue; // Outside the triangle
@@ -258,10 +259,11 @@ mod tests {
         };
         draw_triangle(&mut fb, &v0, &v1, &v2);
 
-        // Pixel (1,1) has barycentric (0.5, 0.0, 0.5) → color ≈ (127, 0, 127, 255).
+        // Pixel (1,1) is the midpoint of v1 (2,0) and v2 (0,2), so its
+        // barycentric coordinate is (0.0, 0.5, 0.5) → color ≈ (0, 127, 127, 255).
         let center = fb.get_pixel(1, 1).unwrap();
-        assert_eq!(center.r, 127);
-        assert_eq!(center.g, 0);
+        assert_eq!(center.r, 0);
+        assert_eq!(center.g, 127);
         assert_eq!(center.b, 127);
         assert_eq!(center.a, 255);
     }
@@ -319,5 +321,29 @@ mod tests {
         };
         draw_triangle(&mut fb, &v0, &v1, &v2);
         assert!(backing.iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn draw_triangle_interpolates_each_corner_color() {
+        let mut backing = [0u32; 20 * 20];
+        let mut fb =
+            Framebuffer::from_slice(&mut backing, 20, 20, 20, PixelFormat::Argb8888).unwrap();
+        let v0 = Vertex2D {
+            position: Vec2::new(2.0, 2.0),
+            color: Color::RED,
+        };
+        let v1 = Vertex2D {
+            position: Vec2::new(18.0, 4.0),
+            color: Color::GREEN,
+        };
+        let v2 = Vertex2D {
+            position: Vec2::new(5.0, 18.0),
+            color: Color::BLUE,
+        };
+        draw_triangle(&mut fb, &v0, &v1, &v2);
+
+        assert_eq!(fb.get_pixel(2, 2), Some(Color::RED));
+        assert_eq!(fb.get_pixel(18, 4), Some(Color::GREEN));
+        assert_eq!(fb.get_pixel(5, 18), Some(Color::BLUE));
     }
 }

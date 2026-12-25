@@ -43,3 +43,11 @@ required-features = ["std"]
 [[example]]
 name = "phase8"
 required-features = ["std"]
+
+[[example]]
+name = "playground_validation"
+required-features = ["std"]
+
+[[example]]
+name = "texture_test"
+required-features = ["std"]

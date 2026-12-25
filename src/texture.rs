@@ -102,22 +102,20 @@ impl Texture {
         let w = self.width as f32;
         let h = self.height as f32;
 
-        // Wrap UVs into [0, 1).
-        let fu = Self::wrap(u, w);
-        let fv = Self::wrap(v, h);
-
         if self.bilinear {
-            let fx = fu * (w - 1.0);
-            let fy = fv * (h - 1.0);
-            let x0 = floor_no_std(fx) as usize;
-            let y0 = floor_no_std(fy) as usize;
+            // Map [0, 1] -> [0, width-1], wrap pixel indices for repeat.
+            let fx = u * (w - 1.0);
+            let fy = v * (h - 1.0);
+            let x0 = floor_no_std(fx) as isize;
+            let y0 = floor_no_std(fy) as isize;
             let tx = fx - x0 as f32;
             let ty = fy - y0 as f32;
 
-            let x0i = x0 % self.width;
-            let y0i = y0 % self.height;
-            let x1i = (x0 + 1) % self.width;
-            let y1i = (y0 + 1) % self.height;
+            // Wrap pixel indices with Euclidean modulo for correct repeat behavior.
+            let x0i = x0.rem_euclid(self.width as isize) as usize;
+            let y0i = y0.rem_euclid(self.height as isize) as usize;
+            let x1i = (x0 + 1).rem_euclid(self.width as isize) as usize;
+            let y1i = (y0 + 1).rem_euclid(self.height as isize) as usize;
 
             let c00 = self.pixels[y0i * self.width + x0i];
             let c10 = self.pixels[y0i * self.width + x1i];
@@ -133,20 +131,12 @@ impl Texture {
 
             Color::rgba(r as u8, g as u8, b as u8, a as u8)
         } else {
-            let xi = fu as usize % self.width;
-            let yi = fv as usize % self.height;
+            // Nearest: map [0, 1] -> [0, width-1], truncate to pixel index, wrap.
+            let x0 = floor_no_std(u * (w - 1.0)) as isize;
+            let y0 = floor_no_std(v * (h - 1.0)) as isize;
+            let xi = x0.rem_euclid(self.width as isize) as usize;
+            let yi = y0.rem_euclid(self.height as isize) as usize;
             self.pixels[yi * self.width + xi]
-        }
-    }
-
-    /// Wraps a scaled coordinate into `[0, size)`.
-    #[inline]
-    fn wrap(uv: f32, size: f32) -> f32 {
-        let scaled = uv % size;
-        if scaled < 0.0 {
-            scaled + size
-        } else {
-            scaled
         }
     }
 }

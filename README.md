@@ -34,6 +34,8 @@ cargo run --example phase6            # 6D: stable Renderer facade + output deco
 cargo run --release --example phase7  # 7D: textured cube (UV sampling, culling, clipping)
 cargo run --release --example phase8  # 8D: multi-object scene (meshes, scene, camera)
 cargo run --release --manifest-path playground/Cargo.toml  # 9D: Aether Playground (external consumer)
+cargo run --release --example playground_validation  # 9V: playground scene validation tests
+cargo run --release --example texture_test  # 9T: texture mapping correctness test
 ```
 
 ---
@@ -465,12 +467,15 @@ scene.draw(&mut fb, &mut depth, &camera);
 - Build a separate Rust application (`playground/`) that depends on Aether as an external consumer via a path dependency.
 - Interactive camera controls (simulated via an orbiting camera across a frame sequence — Aether has no windowing, out of scope).
 - Object rotation/translation (per-frame transform updates on each `SceneObject`).
-- Wireframe and shaded rendering modes: shaded uses `Scene::draw` (textured, perspective-correct, depth-tested); wireframe draws triangle edges via `draw2d::draw_line` after projecting vertices through the MVP matrix.
+- Wireframe and shaded rendering modes: shaded uses `Scene::draw` (textured, perspective-correct, depth-tested); wireframe draws triangle edges via `draw2d::draw_line` after projecting vertices through the MVP matrix, with each object in a distinct color.
 - Texture/material inspection: per-object `mesh::Material` (checker texture on ground/cube, solid orange on tetrahedron, solid white on sign).
 - Scene loading: programmatic `build_scene()` constructs a `mesh::Scene`; structured as an extension point for file-based loading.
 - FPS/frame-time display: `perf::Timer` times each pass, diagnostics printed to stdout (per-frame and per-resolution averages).
 - Resolution controls: renders at 640×360, 800×450, and 1280×720.
 - Rendering diagnostics: triangles submitted per frame, shaded/wireframe timings, FPS estimates.
+- Diagnostics HUD overlaid on every frame (mode bar, progress bar, corner brackets, 7-segment frame counter).
+- Per-object debug renders: each object wireframed alone in its own color at keyframes.
+- Companion JSON diagnostics file with per-frame timings and object inventory.
 
 **New public API:** none — Phase 9 consumes only existing public APIs (`mesh`, `color`, `depth`, `framebuffer`, `draw2d`, `perf`, `output::ppm`, `math`). No changes to the `aether` crate source were required.
 
@@ -481,10 +486,12 @@ cargo run --release --manifest-path playground/Cargo.toml
 ```
 
 Output files are written to `out/`:
-- `out/playground_shaded_<W>x<H>_<f>.ppm` — shaded textured render
-- `out/playground_wireframe_<W>x<H>_<f>.ppm` — wireframe edge render
+- `out/playground_shaded_<W>x<H>_<F:03>.ppm` — shaded textured render (120 frames per resolution)
+- `out/playground_wireframe_<W>x<H>_<F:03>.ppm` — wireframe edge render (120 frames per resolution)
+- `out/playground_obj_<NAME>_<W>x<H>_<F:03>.ppm` — per-object wireframe render (ground, cube, tetrahedron, sign)
+- `out/playground_diagnostics.json` — per-frame timings and object inventory
 
-Each run produces `FRAME_COUNT` frames per resolution with an orbiting camera. Stdout prints per-frame diagnostics (camera angle, triangles submitted, shaded/wireframe ms) and per-resolution averages (ms + FPS).
+Each run produces 120 frames per resolution with an orbiting camera. Stdout prints per-frame diagnostics (camera angle, triangles submitted, shaded/wireframe ms) and per-resolution averages (ms + FPS).
 
 See `playground/src/main.rs` for the full demo source.
 
@@ -492,11 +499,52 @@ See `playground/src/main.rs` for the full demo source.
 
 ---
 
-### Phase 10 — Rendering Correctness and Validation *(Planned)*
+### Phase 10 — Rendering Correctness and Validation *(Implemented)*
 
 **Expectations:**
-- Golden-image regression testing (rendered output matches reference images).
-- Clipping tests (geometry crossing camera planes), texture tests (perspective-correct UV mapping), depth tests (occlusion and draw-order independence), stress tests, regression tests, and cross-configuration tests (`std`, `alloc`, `no_std`).
+- Golden-image / determinism regression testing (rendered output is byte-identical across repeated renders).
+- Clipping tests (geometry crossing the camera near plane).
+- Texture tests (perspective-correct UV mapping verified against an independent manual computation).
+- Depth tests (occlusion and draw-order independence).
+- Stress tests (hundreds of random triangles without panic or out-of-bounds writes).
+- Regression tests (guards against past color-scale and depth-interpolation bugs).
+- Cross-configuration tests (`std`, `alloc`, `no_std` all build and pass).
+
+**Validation tests added (`src/rasterizer.rs`, all `std`-gated):**
+- `textured_perspective_correct_uv_matches_manual` — renders a textured triangle over a
+  horizontal gradient and compares the center pixel to an independent hand-computed
+  perspective-correct UV sample, confirming UV interpolation is perspective-correct and not
+  linear.
+- `clipping_fully_in_front_renders` — complement to the existing behind-near / straddle
+  near-plane clipping tests; confirms a fully-visible triangle renders normally.
+- `depth_occlusion_draw_order_independence` — the nearer surface wins the depth test
+  whether it is drawn before or after the farther surface.
+- `rendering_is_deterministic` — the same scene rendered twice produces byte-identical
+  pixel buffers (no uninitialized memory or ordering dependencies).
+- `stress_many_triangles_no_panic` — 300 pseudo-random triangles rasterized without panic
+  or out-of-bounds writes.
+
+**Pre-existing regression guards retained:**
+- `rasterizer_preserves_color_with_varying_w` — guards against the past color-scale bug
+  (0–255 values passed to a 0–1 API, clamping to white).
+- `backface_culling_skips_flipped_triangle`, `near_plane_clipping_removes_behind_geometry`,
+  `near_plane_clipping_keeps_partly_visible`, `textured_triangle_with_color_modulation`,
+  `textured_triangle_samples_uv_and_modulates`.
+
+**Cross-configuration verification:**
+```bash
+cargo test                                    # std (default): 75 tests
+cargo test --no-default-features              # pure no_std core: 19 tests
+cargo test --no-default-features --features alloc  # alloc-only: 42 tests
+cargo check --no-default-features             # no_std compile
+cargo check --no-default-features --features alloc --lib  # alloc-only compile
+```
+A pre-existing `std`-only `f32::round()` call in the rasterizer's near-plane clipper was
+replaced with the no_std-safe `roundf()` helper so `alloc`-only builds compile cleanly.
+
+**Milestone:** Rendering output is deterministic, depth-occlusion correct, draw-order
+independent, perspective-correctly textured, and verified across `std`, `alloc`, and
+`no_std` configurations.
 
 ---
 
